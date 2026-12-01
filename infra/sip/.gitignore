@@ -1,4 +1,5 @@
 .env
+accounts
 data/
 test/out/
 test/generated/

@@ -1,4 +1,4 @@
-## Flexisip 2.6 for the Robby bridge channel: one domain, two accounts.
+## Flexisip 2.6 for the Robby bridge channel: one domain, accounts from a file.
 ## The entrypoint renders this template into /run/flexisip/flexisip.conf;
 ## @NAME@ placeholders come from the environment (see ../.env.example).
 ## Anything not set here keeps Flexisip's default (`flexisip --dump-default all`).
@@ -38,8 +38,9 @@ enabled=true
 [module::NatHelper]
 enabled=true
 
-# Digest authentication against a static file of two accounts. Requests whose
-# From domain is not @SIP_DOMAIN@ are refused.
+# Digest authentication against the accounts file (hashes only, written by
+# robby-reload-accounts from the "accounts" secret). Requests whose From domain
+# is not @SIP_DOMAIN@ are refused.
 [module::Authentication]
 enabled=true
 auth-domains=@SIP_DOMAIN@
@@ -47,7 +48,10 @@ realm=@SIP_DOMAIN@
 available-algorithms=SHA-256 MD5
 db-implementation=file
 file-path=/run/flexisip/passwd
-cache-expire=300
+# The file backend keeps credentials in a cache for cache-expire seconds and
+# re-reads the file on a cache miss at most once per cache-expire: an account
+# added to the file (or a new password) works within 60 s, without a restart.
+cache-expire=60
 nonce-expires=3600
 
 # No calls to other domains: a request whose To is not @SIP_DOMAIN@ gets
@@ -66,8 +70,11 @@ auth-domains=@SIP_DOMAIN@
 enabled=true
 reg-domains=@SIP_DOMAIN@
 db-implementation=internal
-# The office may register a phone and a desktop client; Robby one device.
-max-contacts-by-aor=3
+# Devices (registered contacts) per account. Above the limit the registrar
+# accepts the new REGISTER and silently drops the OLDEST contact of the account
+# (Record::applyMaxAor); the dropped device learns nothing until it refreshes
+# its registration, which in turn drops the next oldest one.
+max-contacts-by-aor=@MAX_CONTACTS_PER_ACCOUNT@
 max-contacts-per-registration=1
 min-expires=60
 max-expires=3600
@@ -82,7 +89,10 @@ call-fork-timeout=60
 [module::MediaRelay]
 enabled=true
 sdp-port-range=@RTP_PORT_MIN@-@RTP_PORT_MAX@
-max-calls=4
+# Concurrent relayed calls (one per Call-ID; a call forked to several devices
+# of one account counts once). Above it new calls get "503 Maximum number of
+# calls reached". Robby's bridge to N accounts places N calls at once.
+max-calls=@MEDIARELAY_MAX_CALLS@
 force-relay-for-non-ice-targets=true
 prevent-loops=@MEDIARELAY_PREVENT_LOOPS@
 inactivity-period=300

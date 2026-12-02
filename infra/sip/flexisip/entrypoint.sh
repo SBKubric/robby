@@ -1,7 +1,8 @@
 #!/bin/sh
 # Prepares Flexisip's runtime files from the environment, then runs the proxy
 # as the unprivileged user "flexisip".
-#   - /run/flexisip/passwd: the two accounts, as digest hashes (no clear text);
+#   - /run/flexisip/passwd: the accounts from the "accounts" Docker secret, as
+#     digest hashes only (robby-reload-accounts, also used for live reloads);
 #   - /etc/flexisip/tls/{cert,key}.pem: Let's Encrypt (written by the certbot
 #     service) or, if there is none yet, a self-signed fallback;
 #   - /run/flexisip/flexisip.conf: rendered from flexisip.conf.template.
@@ -9,11 +10,6 @@ set -eu
 
 log() { echo "[robby-flexisip] $*"; }
 die() { log "ERROR: $*"; exit 1; }
-
-# Passwords: Docker secret file if present, else the environment variable.
-secret() { # name, env var
-  if [ -s "/run/secrets/$1" ]; then tr -d '\r\n' < "/run/secrets/$1"; else eval "printf '%s' \"\${$2:-}\""; fi
-}
 
 SIP_DOMAIN=${SIP_DOMAIN:-}
 echo "$SIP_DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || die "SIP_DOMAIN is empty or not a host name"
@@ -23,6 +19,8 @@ RTP_PORT_MAX=${RTP_PORT_MAX:-40199}
 LOG_LEVEL=${FLEXISIP_LOG_LEVEL:-message}
 SIP_TCP_DIAG=${SIP_TCP_DIAG:-0}
 MEDIARELAY_PREVENT_LOOPS=${MEDIARELAY_PREVENT_LOOPS:-true}
+MAX_CONTACTS_PER_ACCOUNT=${MAX_CONTACTS_PER_ACCOUNT:-5}
+MEDIARELAY_MAX_CALLS=${MEDIARELAY_MAX_CALLS:-8}
 
 case "$RTP_PORT_MIN$RTP_PORT_MAX" in *[!0-9]*) die "RTP_PORT_MIN/RTP_PORT_MAX must be numbers";; esac
 [ "$RTP_PORT_MIN" -ge 1024 ] && [ "$RTP_PORT_MAX" -gt "$RTP_PORT_MIN" ] && [ "$RTP_PORT_MAX" -le 65535 ] \
@@ -30,29 +28,23 @@ case "$RTP_PORT_MIN$RTP_PORT_MAX" in *[!0-9]*) die "RTP_PORT_MIN/RTP_PORT_MAX mu
 echo "$BIND_ADDRESS" | grep -Eq '^[0-9.]+$' || die "BIND_ADDRESS must be an IPv4 address"
 case "$LOG_LEVEL" in debug|message|warning|error) ;; *) die "FLEXISIP_LOG_LEVEL must be debug|message|warning|error";; esac
 case "$MEDIARELAY_PREVENT_LOOPS" in true|false) ;; *) die "MEDIARELAY_PREVENT_LOOPS must be true|false";; esac
-
-ROBBY_PASSWORD=$(secret robby_password ROBBY_PASSWORD)
-OFFICE_PASSWORD=$(secret office_password OFFICE_PASSWORD)
-for pair in "robby:$ROBBY_PASSWORD" "office:$OFFICE_PASSWORD"; do
-  user=${pair%%:*}; pass=${pair#*:}
-  [ "${#pass}" -ge 16 ] || die "password of '$user' must be at least 16 characters"
-  case "$pass" in *change-me*|*CHANGE_ME*) die "password of '$user' is still the placeholder from .env.example";; esac
-done
+case "$MAX_CONTACTS_PER_ACCOUNT" in ''|*[!0-9]*) die "MAX_CONTACTS_PER_ACCOUNT must be a number";; esac
+[ "$MAX_CONTACTS_PER_ACCOUNT" -ge 1 ] && [ "$MAX_CONTACTS_PER_ACCOUNT" -le 50 ] || die "MAX_CONTACTS_PER_ACCOUNT must be 1-50"
+case "$MEDIARELAY_MAX_CALLS" in ''|*[!0-9]*) die "MEDIARELAY_MAX_CALLS must be a number";; esac
+# 0 would mean "no limit" to Flexisip; not offered.
+[ "$MEDIARELAY_MAX_CALLS" -ge 1 ] && [ "$MEDIARELAY_MAX_CALLS" -le 500 ] || die "MEDIARELAY_MAX_CALLS must be 1-500"
+# A relayed call takes 4 ports (RTP + RTCP on both sides) per forked device.
+if [ $(( (RTP_PORT_MAX - RTP_PORT_MIN + 1) / 4 )) -lt "$MEDIARELAY_MAX_CALLS" ]; then
+  log "WARNING: RTP_PORT_MIN-RTP_PORT_MAX ($RTP_PORT_MIN-$RTP_PORT_MAX) is small for MEDIARELAY_MAX_CALLS=$MEDIARELAY_MAX_CALLS"
+fi
 
 RUN=/run/flexisip
 mkdir -p "$RUN"
 chmod 0750 "$RUN"
 
-# Accounts: HA1 = H(user:realm:password), realm = SIP domain (see template).
-ha1() { printf '%s' "$1:$SIP_DOMAIN:$2" | md5sum | cut -d' ' -f1; }
-ha256() { printf '%s' "$1:$SIP_DOMAIN:$2" | sha256sum | cut -d' ' -f1; }
-(umask 027
-{
-  echo "version:1"
-  echo "robby@$SIP_DOMAIN md5:$(ha1 robby "$ROBBY_PASSWORD") sha256:$(ha256 robby "$ROBBY_PASSWORD") ;"
-  echo "office@$SIP_DOMAIN md5:$(ha1 office "$OFFICE_PASSWORD") sha256:$(ha256 office "$OFFICE_PASSWORD") ;"
-} > "$RUN/passwd")
-unset ROBBY_PASSWORD OFFICE_PASSWORD pass pair
+# Accounts: the "accounts" secret -> $RUN/passwd (hashes only, see the script).
+[ -s /run/secrets/accounts ] || die "no accounts: the 'accounts' secret (ACCOUNTS_FILE, default ./accounts) is missing or empty, see README"
+robby-reload-accounts --init /run/secrets/accounts
 
 # TLS certificate.
 TLS=/etc/flexisip/tls
@@ -83,6 +75,8 @@ sed -e "s/@SIP_DOMAIN@/$SIP_DOMAIN/g" \
     -e "s/@RTP_PORT_MAX@/$RTP_PORT_MAX/g" \
     -e "s/@LOG_LEVEL@/$LOG_LEVEL/g" \
     -e "s/@MEDIARELAY_PREVENT_LOOPS@/$MEDIARELAY_PREVENT_LOOPS/g" \
+    -e "s/@MAX_CONTACTS_PER_ACCOUNT@/$MAX_CONTACTS_PER_ACCOUNT/g" \
+    -e "s/@MEDIARELAY_MAX_CALLS@/$MEDIARELAY_MAX_CALLS/g" \
     /etc/flexisip/flexisip.conf.template > "$RUN/flexisip.conf"
 grep -Eq '^[^#]*@[A-Z_]+@' "$RUN/flexisip.conf" && die "unrendered placeholder in flexisip.conf"
 
@@ -98,6 +92,7 @@ chmod 0640 "$TLS/key.pem"
 chmod 0644 "$TLS/cert.pem"
 
 log "domain $SIP_DOMAIN, TLS on $BIND_ADDRESS:5061, STUN on 3478/udp, media relay ports $RTP_PORT_MIN-$RTP_PORT_MAX/udp"
+log "limits: $MAX_CONTACTS_PER_ACCOUNT devices per account, $MEDIARELAY_MAX_CALLS relayed calls"
 # shellcheck disable=SC2086  # FLEXISIP_EXTRA_ARGS is a list of options
 exec setpriv --reuid=flexisip --regid=flexisip --init-groups --inh-caps=-all \
   flexisip --server proxy -c "$RUN/flexisip.conf" ${FLEXISIP_EXTRA_ARGS:-} "$@"

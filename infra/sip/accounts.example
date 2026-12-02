@@ -1,0 +1,10 @@
+# SIP accounts of sip.sbkubric.com: one per line, "login password".
+# Copy to "accounts" (never commit it: it is in .gitignore), chmod 600, and
+# replace every password with a random one:  openssl rand -base64 24
+#   login     a-z, 0-9, '-' (1-32 characters, not digits only); "robby" is required
+#   password  at least 16 characters, no spaces
+# Empty lines and lines starting with '#' are ignored. After a change:
+#   docker compose exec -T flexisip robby-reload-accounts - < accounts
+robby         change-me-robby-password
+office-phone  change-me-office-phone-password
+mobile        change-me-mobile-password

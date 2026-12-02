@@ -55,6 +55,7 @@ RUN groupadd --system --gid 5061 flexisip \
 
 COPY flexisip.conf.template /etc/flexisip/flexisip.conf.template
 COPY entrypoint.sh /usr/local/bin/robby-flexisip-entrypoint
-RUN chmod 0755 /usr/local/bin/robby-flexisip-entrypoint
+COPY reload-accounts.sh /usr/local/bin/robby-reload-accounts
+RUN chmod 0755 /usr/local/bin/robby-flexisip-entrypoint /usr/local/bin/robby-reload-accounts
 
 ENTRYPOINT ["/usr/local/bin/robby-flexisip-entrypoint"]

@@ -1,7 +1,8 @@
 # SIP server for Robby's bridge channel: Flexisip on the owner's VPS.
 # Infrastructure only: the Robby app itself has no backend. See README.md.
 #
-#   cp .env.example .env    # fill in the domain, e-mail and two passwords
+#   cp .env.example .env              # domain, e-mail, limits
+#   cp accounts.example accounts      # SIP accounts: "login password" per line
 #   docker compose up -d --build
 name: robby-sip
 
@@ -23,10 +24,12 @@ services:
       MEDIARELAY_PREVENT_LOOPS: ${MEDIARELAY_PREVENT_LOOPS:-true}
       SELFSIGNED_EXTRA_SAN: ${SELFSIGNED_EXTRA_SAN:-}
       FLEXISIP_EXTRA_ARGS: ${FLEXISIP_EXTRA_ARGS:-}
-    # Passwords as secret files, so they are not in `docker inspect`.
+      MAX_CONTACTS_PER_ACCOUNT: ${MAX_CONTACTS_PER_ACCOUNT:-5}
+      MEDIARELAY_MAX_CALLS: ${MEDIARELAY_MAX_CALLS:-8}
+    # The accounts file as a secret (/run/secrets/accounts), so passwords are
+    # not in `docker inspect` or the environment.
     secrets:
-      - robby_password
-      - office_password
+      - accounts
     volumes:
       - ./data/tls:/etc/flexisip/tls
       - ./data/log:/var/opt/belledonne-communications/log/flexisip
@@ -64,7 +67,5 @@ services:
       options: { max-size: "5m", max-file: "3" }
 
 secrets:
-  robby_password:
-    environment: ROBBY_PASSWORD
-  office_password:
-    environment: OFFICE_PASSWORD
+  accounts:
+    file: ${ACCOUNTS_FILE:-./accounts}

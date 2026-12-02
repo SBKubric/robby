@@ -1,0 +1,4 @@
+37c12dccbdb6cec515765b6f4cb15f555fa992e7bed24777b1df94472b60b6c6  bootloader.bin
+73c0b5c3e5fcba3a151cc70c453c93dd5f4798899e7f2f8cca76da1f32ffc501  partition-table.bin
+56c8f27ea6496e088a40702f8adb6f44fe5bdfb954c0b8e6f6f6acf0f74f38fd  robby-esp32-hfp-spike-app.bin
+8d86e43fe7c5d289a2cf3d8b14c9c28bb407189eaba79caeb85b7ec8e5a0e2d5  robby-esp32-hfp-spike.bin

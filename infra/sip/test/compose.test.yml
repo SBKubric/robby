@@ -7,3 +7,6 @@ services:
     volumes:
       - ./test/generated/data/tls:/etc/flexisip/tls
       - ./test/generated/data/log:/var/opt/belledonne-communications/log/flexisip
+  b2bua:
+    volumes:
+      - ./test/generated/data/log:/var/opt/belledonne-communications/log/flexisip

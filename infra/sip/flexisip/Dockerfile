@@ -53,7 +53,7 @@ RUN groupadd --system --gid 5061 flexisip \
  && useradd --system --uid 5061 --gid 5061 --home-dir /nonexistent --shell /usr/sbin/nologin flexisip \
  && chgrp flexisip /etc/flexisip && chmod 0750 /etc/flexisip
 
-COPY flexisip.conf.template /etc/flexisip/flexisip.conf.template
+COPY flexisip.conf.template sip-bridge.json.template /etc/flexisip/
 COPY entrypoint.sh /usr/local/bin/robby-flexisip-entrypoint
 COPY reload-accounts.sh /usr/local/bin/robby-reload-accounts
 RUN chmod 0755 /usr/local/bin/robby-flexisip-entrypoint /usr/local/bin/robby-reload-accounts

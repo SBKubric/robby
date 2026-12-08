@@ -26,6 +26,12 @@ services:
       FLEXISIP_EXTRA_ARGS: ${FLEXISIP_EXTRA_ARGS:-}
       MAX_CONTACTS_PER_ACCOUNT: ${MAX_CONTACTS_PER_ACCOUNT:-5}
       MEDIARELAY_MAX_CALLS: ${MEDIARELAY_MAX_CALLS:-8}
+      B2BUA_NET_PREFIX: ${B2BUA_NET_PREFIX:-172.31.41}
+      B2BUA_MAX_CALLS: ${B2BUA_MAX_CALLS:-4}
+    # The proxy listens on the host's address on the "b2bua" network
+    # (B2BUA_NET_PREFIX.1:5070/tcp): that network must exist first.
+    depends_on:
+      - b2bua
     # The accounts file as a secret (/run/secrets/accounts), so passwords are
     # not in `docker inspect` or the environment.
     secrets:
@@ -37,6 +43,39 @@ services:
       - /run/flexisip:mode=0750
     healthcheck:
       test: ["CMD-SHELL", "openssl s_client -connect 127.0.0.1:5061 -brief </dev/null >/dev/null 2>&1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  # Flexisip's B2BUA (sip-bridge): takes calls to phone numbers from the proxy
+  # and calls the account "robby" with the number (see README). Same image,
+  # its own process and container: no host network, no published ports, no
+  # accounts, no TLS key. It talks only to the proxy, over its own network.
+  b2bua:
+    image: robby-flexisip:2.6.2-1
+    build: ./flexisip
+    command: ["b2bua"]
+    restart: unless-stopped
+    environment:
+      SIP_DOMAIN: ${SIP_DOMAIN:?set SIP_DOMAIN in .env}
+      FLEXISIP_LOG_LEVEL: ${FLEXISIP_LOG_LEVEL:-message}
+      MEDIARELAY_MAX_CALLS: ${MEDIARELAY_MAX_CALLS:-8}
+      B2BUA_NET_PREFIX: ${B2BUA_NET_PREFIX:-172.31.41}
+      B2BUA_MAX_CALLS: ${B2BUA_MAX_CALLS:-4}
+      FLEXISIP_EXTRA_ARGS: ${FLEXISIP_EXTRA_ARGS:-}
+    networks:
+      b2bua:
+        ipv4_address: ${B2BUA_NET_PREFIX:-172.31.41}.2
+    volumes:
+      - ./data/log:/var/opt/belledonne-communications/log/flexisip
+    tmpfs:
+      - /run/flexisip:mode=0750
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6067"]
       interval: 60s
       timeout: 10s
       retries: 3
@@ -65,6 +104,18 @@ services:
     logging:
       driver: json-file
       options: { max-size: "5m", max-file: "3" }
+
+# The B2BUA's private network: the host (proxy) is .1, the B2BUA is .2. No
+# masquerading: the B2BUA cannot reach the internet, only this host.
+networks:
+  b2bua:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: ${B2BUA_NET_PREFIX:-172.31.41}.0/24
+          gateway: ${B2BUA_NET_PREFIX:-172.31.41}.1
 
 secrets:
   accounts:

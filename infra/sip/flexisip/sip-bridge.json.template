@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "providers": [
+    {
+      "name": "number-to-robby",
+      "accountPool": "robby",
+      "triggerCondition": {
+        "strategy": "MatchRegex",
+        "source": "{incoming.requestUri}",
+        "pattern": "sip:\\+?[0-9]{3,15}@@SIP_DOMAIN_REGEX@(;.*)?"
+      },
+      "accountToUse": { "strategy": "Random" },
+      "onAccountNotFound": "decline",
+      "outgoingInvite": {
+        "to": "sip:robby@@SIP_DOMAIN@?X-Robby-Number={incoming.requestUri.user}",
+        "from": "sip:{incoming.from.user}@@SIP_DOMAIN@",
+        "mediaEncryption": "sdes",
+        "enableAvpf": false
+      }
+    }
+  ],
+  "accountPools": {
+    "robby": {
+      "outboundProxy": "<sip:@B2BUA_PROXY_IP@:5070;transport=tcp>",
+      "registrationRequired": false,
+      "maxCallsPerLine": @B2BUA_MAX_CALLS@,
+      "loader": [
+        { "uri": "sip:robby-b2bua@@SIP_DOMAIN@" }
+      ]
+    }
+  }
+}

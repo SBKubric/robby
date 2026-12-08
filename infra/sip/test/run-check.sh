@@ -12,13 +12,18 @@
 #   3. call B, ICE off: media can only go through Flexisip's MediaRelay;
 #      each call: robby -> office-phone, auto-answer, 1000 Hz / 440 Hz tones
 #      both ways, recordings checked, SRTP suite, clean hang-up;
-#   4. office-phone -> mobile (an account name: normal routing), and
-#      office-phone -> +79001234567 (a phone number: what reaches robby);
-#   5. device limit: MAX_CONTACTS_PER_ACCOUNT=2, a third device of "mobile";
-#   6. live reload of the accounts file (robby-reload-accounts): new account,
+#   4. office-phone -> mobile (an account name: normal routing);
+#   5. phone numbers through the B2BUA (sip-bridge): office-phone dials
+#      +79001234567 -> robby gets the call with X-Robby-Number, rings, answers;
+#      tones both ways, SRTP on both legs with different keys (the B2BUA
+#      re-encrypts); robby rejects with 486/403/480/404 -> office-phone gets
+#      the same code; office-phone hangs up while ringing -> robby gets CANCEL;
+#      robby offline; robby dials a number -> refused (404), nothing reaches it;
+#   6. device limit: MAX_CONTACTS_PER_ACCOUNT=2, a third device of "mobile";
+#   7. live reload of the accounts file (robby-reload-accounts): new account,
 #      new password, removed account, a broken file; no restart, robby's
 #      registration from before the reload still gets calls;
-#   7. certificate renewal through certbot/deploy-hook.sh without a restart.
+#   8. certificate renewal through certbot/deploy-hook.sh without a restart.
 #
 # Needs root (the clients run in a private mount namespace with their own
 # /etc/hosts), Docker with compose, openssl, python3, and pjsua:
@@ -39,6 +44,9 @@ KEEP=${KEEP:-0}
 PROJECT=${COMPOSE_PROJECT:-robby-sip-test}
 IMAGE=robby-flexisip:2.6.2-1
 NUMBER=+79001234567
+# The B2BUA's Docker network for this run (not the production default, so a
+# local deployment on the same machine does not collide).
+B2BUA_NET_PREFIX=${B2BUA_NET_PREFIX:-172.31.141}
 
 [[ -n "$PJSUA" && -x "$PJSUA" ]] || { echo "set PJSUA=/path/to/pjsua (test/build-pjsua-linux.sh builds one)" >&2; exit 2; }
 [[ $(id -u) -eq 0 ]] || { echo "run as root (unshare + bind-mount of /etc/hosts for the clients)" >&2; exit 2; }
@@ -56,8 +64,10 @@ robby         $ROBBY_PW
 office-phone  $OFFICE_PW
 
 mobile	$MOBILE_PW
+spare         $(pwgen)
 EOF
-# After the reload: mobile gets a new password, tablet is new, office-phone is gone.
+# After the reload: mobile gets a new password, tablet is new, office-phone and
+# spare (never registered) are gone.
 cat > "$GEN/accounts.reload" <<EOF
 robby   $ROBBY_PW
 mobile  $MOBILE_PW2
@@ -70,15 +80,39 @@ ACCOUNTS_FILE=$GEN/accounts
 COMPOSE_PROFILES=
 MEDIARELAY_PREVENT_LOOPS=false
 MAX_CONTACTS_PER_ACCOUNT=2
+B2BUA_NET_PREFIX=$B2BUA_NET_PREFIX
 FLEXISIP_LOG_LEVEL=${FLEXISIP_LOG_LEVEL:-message}
 EOF
 )
 
+COMPOSE_FILES=(-f "$ROOT/docker-compose.yml" -f "$TEST/compose.test.yml")
+# A kernel without IPv6 (some CI sandboxes): the B2BUA's liblinphone listens on
+# [::0] and cannot start there; a test-only shim maps its IPv6 sockets to IPv4
+# (see no-ipv6-shim.c). A normal kernel, such as the VPS's, does not need it.
+NO_IPV6=0
+if [[ ! -e /proc/net/if_inet6 ]]; then
+  NO_IPV6=1
+  command -v gcc >/dev/null || { echo "this kernel has no IPv6: gcc is needed for test/no-ipv6-shim.c" >&2; exit 2; }
+  gcc -shared -fPIC -O2 -o "$GEN/no-ipv6-shim.so" "$TEST/no-ipv6-shim.c" -ldl
+  cat > "$GEN/compose.no-ipv6.yml" <<EOF
+services:
+  b2bua:
+    environment:
+      LD_PRELOAD: /opt/robby-test/no-ipv6-shim.so
+    volumes:
+      - $GEN/no-ipv6-shim.so:/opt/robby-test/no-ipv6-shim.so:ro
+EOF
+  COMPOSE_FILES+=(-f "$GEN/compose.no-ipv6.yml")
+fi
 compose() {
-  docker compose -p "$PROJECT" --project-directory "$ROOT" --env-file "$GEN/test.env" \
-    -f "$ROOT/docker-compose.yml" -f "$TEST/compose.test.yml" "$@"
+  docker compose -p "$PROJECT" --project-directory "$ROOT" --env-file "$GEN/test.env" "${COMPOSE_FILES[@]}" "$@"
 }
 fcli() { compose exec -T flexisip python3 /opt/belledonne-communications/bin/flexisip_cli.py --pid 1 "$@" 2>&1; }
+# REGISTRAR_CLEAR of an address with no registration crashes Flexisip 2.6.2
+# (null record in src/cli.cc), so clear only an address that has one.
+fclear() { # login
+  if fcli REGISTRAR_GET "sip:$1@$DOMAIN" | grep -q '"contact"'; then fcli REGISTRAR_CLEAR "sip:$1@$DOMAIN" > /dev/null || true; fi
+}
 PIDS=()
 # Stops this run's pjsua clients (killing the background job leaves pjsua running).
 stop_clients() {
@@ -109,8 +143,12 @@ for _ in $(seq 1 60); do
   [[ -s "$GEN/data/tls/cert.pem" ]] && openssl s_client -connect 127.0.0.1:5061 -brief </dev/null >/dev/null 2>&1 && break
   sleep 1
 done
+b2bua_up() { compose exec -T b2bua bash -c 'exec 3<>/dev/tcp/127.0.0.1/6067' >/dev/null 2>&1; }
+for _ in $(seq 1 30); do b2bua_up && break; sleep 1; done
 compose logs --no-color flexisip > "$OUT/flexisip-start.log" 2>&1 || true
+compose logs --no-color b2bua > "$OUT/b2bua-start.log" 2>&1 || true
 openssl s_client -connect 127.0.0.1:5061 -brief </dev/null >/dev/null 2>&1 || { echo "Flexisip did not start, see out/flexisip-start.log" >&2; exit 1; }
+b2bua_up || { echo "B2BUA did not start, see out/b2bua-start.log" >&2; exit 1; }
 CA=$GEN/data/tls/cert.pem   # the self-signed fallback is its own trust anchor
 compose exec -T flexisip grep -E '^(max-contacts-by-aor|max-calls|cache-expire)=' /run/flexisip/flexisip.conf \
   > "$OUT/limits.txt" 2>&1 || true
@@ -144,6 +182,14 @@ wait_reg() { # name [timeout s]
   for _ in $(seq 1 $((${2:-10} * 2))); do grep -q "registration success" "$OUT/$1-pjsua.log" 2>/dev/null && return 0; sleep 0.5; done
   return 1
 }
+# pjsua writes its log with a delay: for short-lived clients ask the registrar.
+wait_bound() { # login [timeout s]
+  for _ in $(seq 1 $((${2:-15} * 2))); do
+    fcli REGISTRAR_GET "sip:$1@$DOMAIN" | grep -q '"contact"' && return 0
+    sleep 0.5
+  done
+  return 1
+}
 # The first INVITE a client received: request line and To.
 got_invite() { awk '/^INVITE sip:/{print; f=1; next} f&&/^To:/{print; exit}' "$1"; }
 
@@ -171,23 +217,86 @@ call() { # tag, ice-args-array-name
 call a ICE_ON
 call b ICE_OFF
 
-# 4. Routing: an account name and a phone number, with robby and mobile online.
+# 4. Routing: an account name, with robby and mobile online.
 pj route-robby 30 "${REG[@]}" "${ROBBY[@]}" --local-port=6060 --auto-answer=200 &
 PIDS+=($!)
 pj route-mobile 30 "${REG[@]}" "${MOBILE[@]}" --local-port=6110 --auto-answer=200 &
 PIDS+=($!)
 wait_reg route-robby || true; wait_reg route-mobile || true
 pj route-to-mobile 9 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 --duration=3 "sip:mobile@$DOMAIN" || true
-pj route-to-number 6 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 --duration=3 "sip:$NUMBER@$DOMAIN" || true
 wait || true
 
-# 5. Device limit (MAX_CONTACTS_PER_ACCOUNT=2): three devices of "mobile", one
+# 5. Phone numbers through the B2BUA. Each robby client is started first and
+# waited for in the registrar (fresh binding), then office-phone calls.
+robby_up() { # name lifetime extra-args... (robby in the background, registered)
+  local name=$1 life=$2; shift 2
+  fclear robby
+  pj "$name" "$life" "${REG[@]}" "${ROBBY[@]}" --local-port=6060 "$@" &
+  PIDS+=($!)
+  wait_bound robby || true
+}
+# 5a. office-phone dials the number; robby rings for RING_SECS, then answers
+# (as Robby does once the GSM side answers); tones both ways.
+RING_SECS=4
+fclear robby
+( for _ in $(seq 1 120); do [[ -e "$GEN/num-office-started" ]] && break; sleep 0.25; done
+  sleep $((RING_SECS + 1)); echo a; echo 200; sleep $((CALL_SECS + 8)); echo q ) |
+  in_ns "$PJSUA" "${COMMON[@]}" "${REG[@]}" --log-file="$OUT/num-robby-pjsua.log" "${ROBBY[@]}" \
+    --local-port=6060 --rtp-port=4000 --auto-answer=180 \
+    --play-file="$GEN/robby-tone.wav" --auto-play --rec-file="$OUT/num-robby-heard.wav" --auto-rec \
+    > "$OUT/num-robby-console.log" 2>&1 &
+PIDS+=($!)
+wait_bound robby || true
+touch "$GEN/num-office-started"
+( sleep $((CALL_SECS + RING_SECS + 12)); echo q ) |
+  in_ns "$PJSUA" "${COMMON[@]}" "${REG[@]}" --log-file="$OUT/num-office-pjsua.log" "${OFFICE[@]}" \
+    --local-port=6070 --rtp-port=4100 --duration="$CALL_SECS" \
+    --play-file="$GEN/office-tone.wav" --auto-play --rec-file="$OUT/num-office-heard.wav" --auto-rec \
+    "sip:$NUMBER@$DOMAIN" > "$OUT/num-office-console.log" 2>&1 || true
+wait || true
+compose exec -T b2bua python3 /opt/belledonne-communications/bin/flexisip_cli.py --server b2bua --pid 1 \
+  SIP_BRIDGE INFO > "$OUT/b2bua-info.json" 2>&1 || true
+
+# 5b. robby rejects: the caller must get the same code.
+REJECT_CODES="486 403 480 404"
+for code in $REJECT_CODES; do
+  robby_up "rej$code-robby" 14 --auto-answer="$code"
+  pj "rej$code-office" 6 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 "sip:$NUMBER@$DOMAIN" || true
+  wait || true
+done
+
+# 5c. office-phone gives up while robby rings: robby must get the CANCEL.
+robby_up cancel-robby 16 --auto-answer=180
+( sleep 5; echo h; sleep 3; echo q ) |
+  in_ns "$PJSUA" "${COMMON[@]}" "${REG[@]}" --log-file="$OUT/cancel-office-pjsua.log" "${OFFICE[@]}" \
+    --local-port=6070 "sip:$NUMBER@$DOMAIN" > "$OUT/cancel-office-console.log" 2>&1 || true
+wait || true
+
+# 5d. robby offline (no registration): what the caller gets.
+fclear robby
+pj offline-office 6 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 "sip:$NUMBER@$DOMAIN" || true
+
+# 5e. robby dials a number: refused; it must not come back to robby through
+# the B2BUA (a second robby device is online to see it).
+robby_up loop-robby-rx 14 --auto-answer=200
+pj loop-robby-tx 6 "${REG[@]}" "${ROBBY[@]}" --local-port=6080 "sip:$NUMBER@$DOMAIN" || true
+wait || true
+
+# 5f. Known limit, reported, not a check: a caller without SRTP (RTP/AVP offer).
+# Flexisip 2.6.2's B2BUA cannot require SRTP on the incoming leg; only the
+# caller's own setting ("media encryption mandatory" in Linphone) does.
+robby_up nosrtp-robby 14 --auto-answer=200
+pj nosrtp-office 8 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 --use-srtp=0 --duration=2 "sip:$NUMBER@$DOMAIN" || true
+wait || true
+compose logs --no-color b2bua > "$OUT/b2bua.log" 2>&1 || true
+
+# 6. Device limit (MAX_CONTACTS_PER_ACCOUNT=2): three devices of "mobile", one
 # after the other; after each one, which devices the registrar holds.
 limit_devices() { python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 print(" ".join(sorted(c["unique-id"].strip("\"<>")[-1] for c in d.get("contacts", []))))' "$1" 2>/dev/null || true; }
-fcli REGISTRAR_CLEAR "sip:mobile@$DOMAIN" > /dev/null || true   # mobile's device from step 4
+fclear mobile   # mobile's device from step 4, if any
 for d in 1 2 3; do
   pj "limit-dev$d" 30 "${REG[@]}" "${MOBILE[@]}" --local-port=$((6120 + 10 * d)) \
     --instance-id="urn:uuid:00000000-0000-4000-8000-00000000000$d" &
@@ -202,7 +311,7 @@ done
 fcli REGISTRAR_GET "sip:mobile@$DOMAIN" > "$OUT/limit-registrar.json" || true
 wait || true
 
-# 6. Live reload of the accounts file.
+# 7. Live reload of the accounts file.
 pj reload-robby 150 "${REG[@]}" "${ROBBY[@]}" --local-port=6060 --auto-answer=200 &
 PIDS+=($!)
 pj reload-office 150 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 &
@@ -238,7 +347,7 @@ RESTARTS=$(docker inspect -f '{{.RestartCount}}' "$(compose ps -q flexisip)")
 stop_clients
 wait 2>/dev/null || true
 
-# 7. Certificate renewal: a new certificate installed by the real certbot deploy
+# 8. Certificate renewal: a new certificate installed by the real certbot deploy
 # hook (as after a Let's Encrypt renewal) must be served without a restart.
 fpr() { openssl s_client -connect 127.0.0.1:5061 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2; }
 OLD_FPR=$(fpr)
@@ -273,6 +382,15 @@ first() { grep -m1 -E "$1" "$2" 2>/dev/null | sed -E 's/^[0-9:.]+ +//; s/inline:
 answer_sdp() { awk '/SIP\/2.0 200 OK/{p=1} p&&/^CSeq: [0-9]+ INVITE/{inv=1} p&&inv&&/^(c=|m=audio|a=candidate)/{print} /^--end msg--/{if(inv)exit; p=0}' "$1"; }
 relayed() { answer_sdp "$1" | grep -qE "^m=audio (4[0-9]{4}) " && answer_sdp "$1" | grep -qE "^c=IN IP4 127\.0\.0\.1"; }
 no_invite() { ! grep -q "^INVITE sip:" "$1"; }
+# The first INVITE a client received (robby) or sent (office-phone): whole message.
+rx_invite() { awk '/RX [0-9]+ bytes Request msg INVITE/{f=1; next} f&&/^--end msg--/{exit} f' "$1"; }
+tx_invite() { awk '/TX [0-9]+ bytes Request msg INVITE/{f=1; next} f&&/^--end msg--/{exit} f' "$1"; }
+keys() { grep -oE 'inline:[^ |]+' | sort -u; }
+# Seconds between the first lines matching two patterns (HH:MM:SS.mmm stamps).
+secs_between() { awk -v a="$2" -v b="$3" '
+  function t(s) { split(s, x, ":"); return x[1] * 3600 + x[2] * 60 + x[3] }
+  ta == "" && $0 ~ a { ta = t($1) } ta != "" && $0 ~ b { printf "%.1f", t($1) - ta; exit }' "$1"; }
+reason() { grep -m1 -oE 'DISCONNECTED \[reason=[0-9]+[^]]*' "$1" 2>/dev/null | sed 's/DISCONNECTED \[reason=//' || true; }
 {
   echo "Flexisip local check, $(date -u '+%F %T UTC'), domain $DOMAIN -> 127.0.0.1"
   echo "Flexisip: $(docker run --rm --entrypoint flexisip "$IMAGE" --version 2>/dev/null | grep -m1 -oE 'version: [0-9.]+')"
@@ -310,8 +428,28 @@ no_invite() { ! grep -q "^INVITE sip:" "$1"; }
   echo "[routing: office-phone calls]"
   echo "  -> mobile:      caller $(first 'is DISCONNECTED' "$OUT/route-to-mobile-pjsua.log")"
   echo "                  mobile got: $(got_invite "$OUT/route-mobile-pjsua.log" | tr '\n' ' ')"
-  echo "  -> $NUMBER: caller $(first 'is DISCONNECTED' "$OUT/route-to-number-pjsua.log")"
-  echo "                  robby got: $(got_invite "$OUT/route-robby-pjsua.log" | tr '\n' ' ')"
+  echo
+  echo "[phone numbers through the B2BUA: office-phone dials $NUMBER]"
+  echo "  B2BUA: $(grep -m1 -oE 'B2BUA \(sip-bridge\).*' "$OUT/b2bua-start.log")"
+  echo "  INVITE robby got (leg 2, from the B2BUA through the proxy):"
+  rx_invite "$OUT/num-robby-pjsua.log" | grep -E '^(INVITE|From|To|User-Agent|X-Robby-Number|X-Flexisip-B2BUA|m=audio|c=IN|o=)' \
+    | sed -E 's/;tag=[^ ;>]+/;tag=…/; s/^/    /'
+  echo "  office-phone: 180 Ringing -> 200 OK: $(secs_between "$OUT/num-office-pjsua.log" 'state changed to EARLY' 'state changed to CONFIRMED') s (robby rang ${RING_SECS} s)"
+  echo "  SRTP office-phone (leg 1): $(grep -m1 -oE 'SRTP status: [A-Za-z]+[^]]*Crypto-suite: [A-Z0-9_]+' "$OUT/num-office-pjsua.log" || true)"
+  echo "  SRTP robby (leg 2):        $(grep -m1 -oE 'SRTP status: [A-Za-z]+[^]]*Crypto-suite: [A-Z0-9_]+' "$OUT/num-robby-pjsua.log" || true)"
+  echo "  SDES keys shared by the two legs: $(comm -12 <(tx_invite "$OUT/num-office-pjsua.log" | keys) <(rx_invite "$OUT/num-robby-pjsua.log" | keys) | wc -l)"
+  echo "  codec: office $(grep -m1 -oE '(PCMU|PCMA) @[0-9]+kHz' "$OUT/num-office-pjsua.log" || true), robby $(grep -m1 -oE '(PCMU|PCMA) @[0-9]+kHz' "$OUT/num-robby-pjsua.log" || true)"
+  python3 "$TEST/wavtool.py" analyze "$OUT/num-robby-heard.wav" 440 1000 | sed "s#$OUT/##; s/^/  /" || true
+  python3 "$TEST/wavtool.py" analyze "$OUT/num-office-heard.wav" 1000 440 | sed "s#$OUT/##; s/^/  /" || true
+  echo "  end: office-phone $(reason "$OUT/num-office-pjsua.log"), robby $(reason "$OUT/num-robby-pjsua.log")"
+  for code in $REJECT_CODES; do
+    echo "  robby answers $code -> office-phone gets: $(reason "$OUT/rej$code-office-pjsua.log")"
+  done
+  echo "  office-phone hangs up while robby rings: office-phone $(reason "$OUT/cancel-office-pjsua.log"), robby got $(grep -m1 -E '^CANCEL sip:' "$OUT/cancel-robby-pjsua.log" | cut -d' ' -f1 || true) -> $(reason "$OUT/cancel-robby-pjsua.log")"
+  echo "  robby offline -> office-phone gets: $(reason "$OUT/offline-office-pjsua.log")"
+  echo "  robby dials $NUMBER -> $(reason "$OUT/loop-robby-tx-pjsua.log"); INVITEs at robby's other device: $(grep -c '^INVITE sip:' "$OUT/loop-robby-rx-pjsua.log" || true)"
+  echo "  known limit, caller without SRTP: office-phone $(grep -m1 -oE 'SRTP status: [A-Za-z ]+' "$OUT/nosrtp-office-pjsua.log" || true), call $(reason "$OUT/nosrtp-office-pjsua.log"); robby $(grep -m1 -oE 'SRTP status: [A-Za-z]+' "$OUT/nosrtp-robby-pjsua.log" || true)"
+  echo "  B2BUA state: $(tr -d ' \n' < "$OUT/b2bua-info.json" | cut -c1-200)"
   echo
   echo "[device limit: MAX_CONTACTS_PER_ACCOUNT=2, devices 1, 2, 3 of mobile registered in this order]"
   for d in 1 2 3; do
@@ -344,7 +482,7 @@ no_invite() { ! grep -q "^INVITE sip:" "$1"; }
     check "renewed certificate served without restart" test -n "$RELOAD_SECS"
     check "registration over renewed certificate"      grep -q "registration success" "$OUT/after-reload-pjsua.log"
   fi
-  check "accounts: three from the file"          grep -q "3 accounts: robby office-phone mobile" "$OUT/flexisip-start.log"
+  check "accounts: four from the file"           grep -q "4 accounts: robby office-phone mobile spare" "$OUT/flexisip-start.log"
   check "limits rendered from .env"              grep -qx "max-contacts-by-aor=2" "$OUT/limits.txt"
   check "wrong password refused (403)"           grep -qE 'status=403' "$OUT/neg-wrongpass-pjsua.log"
   check "wrong password never registered"        bash -c "! grep -q 'registration success' '$OUT/neg-wrongpass-pjsua.log'"
@@ -364,13 +502,28 @@ no_invite() { ! grep -q "^INVITE sip:" "$1"; }
   check "B: SDP answer points to MediaRelay"     relayed "$OUT/b-robby-pjsua.log"
   check "office-phone -> mobile answered"        grep -qE "DISCONNECTED \[reason=200" "$OUT/route-to-mobile-pjsua.log"
   check "mobile got the call, To: mobile"        bash -c "got_invite() { awk '/^INVITE sip:/{print; f=1; next} f&&/^To:/{print; exit}' \"\$1\"; }; got_invite '$OUT/route-mobile-pjsua.log' | grep -q '^To: .*sip:mobile@'"
-  check "number call: not relayed (404), robby got nothing" \
-    bash -c "grep -qE 'DISCONNECTED \[reason=404' '$OUT/route-to-number-pjsua.log' && ! grep -q '^INVITE sip:' '$OUT/route-robby-pjsua.log'"
+  check "number: robby got the call from the B2BUA" bash -c "rx_invite() { awk '/RX [0-9]+ bytes Request msg INVITE/{f=1; next} f&&/^--end msg--/{exit} f' \"\$1\"; }; rx_invite '$OUT/num-robby-pjsua.log' | grep -q '^User-Agent: Flexisip-B2BUA/'"
+  check "number: X-Robby-Number: $NUMBER"         bash -c "tr -d '\r' < '$OUT/num-robby-pjsua.log' | grep -qxF 'X-Robby-Number: $NUMBER'"
+  check "number: caller's login in From"          grep -qE "^From: <sip:office-phone@$DOMAIN>" "$OUT/num-robby-pjsua.log"
+  check "number: ringing until robby answers"     awk -v d="$(secs_between "$OUT/num-office-pjsua.log" 'state changed to EARLY' 'state changed to CONFIRMED')" -v r="$RING_SECS" 'BEGIN { exit !(d != "" && d >= r - 1) }'
+  check "number: SRTP active (office-phone leg)"  grep -q "SRTP status: Active" "$OUT/num-office-pjsua.log"
+  check "number: SRTP active (robby leg)"         grep -q "SRTP status: Active" "$OUT/num-robby-pjsua.log"
+  check "number: own SRTP keys per leg"           test "$(comm -12 <(tx_invite "$OUT/num-office-pjsua.log" | keys) <(rx_invite "$OUT/num-robby-pjsua.log" | keys) | wc -l)" = 0 -a -n "$(rx_invite "$OUT/num-robby-pjsua.log" | keys)"
+  check "number: office-phone hears robby (1000 Hz)" python3 "$TEST/wavtool.py" analyze "$OUT/num-office-heard.wav" 1000 440
+  check "number: robby hears office-phone (440 Hz)"  python3 "$TEST/wavtool.py" analyze "$OUT/num-robby-heard.wav" 440 1000
+  check "number: hang-up reaches robby (BYE)"     grep -qE "DISCONNECTED \[reason=200" "$OUT/num-robby-pjsua.log"
+  for code in $REJECT_CODES; do
+    check "number: robby $code -> office-phone $code" grep -qE "DISCONNECTED \[reason=$code" "$OUT/rej$code-office-pjsua.log"
+  done
+  check "number: caller's CANCEL reaches robby"   grep -qE '^CANCEL sip:' "$OUT/cancel-robby-pjsua.log"
+  check "number: robby itself refused (404), no loop" bash -c "grep -qE 'DISCONNECTED \[reason=404' '$OUT/loop-robby-tx-pjsua.log' && ! grep -q '^INVITE sip:' '$OUT/loop-robby-rx-pjsua.log'"
+  check "number: no client got 482 Loop Detected" bash -c "! grep -qh '^SIP/2.0 482' '$OUT'/*-pjsua.log"
   check "limit: third device accepted"           grep -q "registration success" "$OUT/limit-dev3-pjsua.log"
   check "limit: oldest device dropped (2 3 kept)" test "$(limit_devices "$OUT/limit-registrar.json")" = "2 3"
   check "reload: helper succeeded"               test "$RELOAD_RC" = 0
   check "reload: broken file rejected"           test "$BROKEN_RC" != 0
   check "reload: removed account unregistered"   bash -c "grep -q '\"contact\"' '$OUT/reload-office-before.json' && ! grep -q '\"contact\"' '$OUT/reload-office-after.json'"
+  check "reload: removed unregistered account ok" grep -q "spare: no registrations" "$OUT/reload.log"
   check "reload: old password refused at once"   grep -qE 'status=403' "$OUT/reload-mobile-oldpw-pjsua.log"
   check "reload: removed account refused"        grep -qE 'status=403' "$OUT/reload-office-login-pjsua.log"
   check "reload: new account works (<= 65 s)"    test -n "$TABLET_SECS" -a "${TABLET_SECS:-999}" -le 65

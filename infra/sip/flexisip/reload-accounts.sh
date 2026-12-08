@@ -109,6 +109,12 @@ for login in $changed $removed; do
   log "  $login: cached credential dropped: $(cli AUTH_CACHE_DELETE "$login" "$SIP_DOMAIN")"
 done
 for login in $removed; do
-  log "  $login: registrations dropped: $(cli REGISTRAR_CLEAR "sip:$login@$SIP_DOMAIN")"
+  # REGISTRAR_CLEAR of an address with no registration crashes Flexisip 2.6.2
+  # (src/cli.cc dereferences a null record), so clear only what exists.
+  if cli REGISTRAR_GET "sip:$login@$SIP_DOMAIN" | grep -q '"contact"'; then
+    log "  $login: registrations dropped: $(cli REGISTRAR_CLEAR "sip:$login@$SIP_DOMAIN")"
+  else
+    log "  $login: no registrations"
+  fi
 done
 log "Flexisip re-reads the file within 60 s (module::Authentication cache-expire); no restart, registrations kept."

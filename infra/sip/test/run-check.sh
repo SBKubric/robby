@@ -281,6 +281,13 @@ pj offline-office 6 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 "sip:$NUMBER@$D
 robby_up loop-robby-rx 14 --auto-answer=200
 pj loop-robby-tx 6 "${REG[@]}" "${ROBBY[@]}" --local-port=6080 "sip:$NUMBER@$DOMAIN" || true
 wait || true
+
+# 5f. Known limit, reported, not a check: a caller without SRTP (RTP/AVP offer).
+# Flexisip 2.6.2's B2BUA cannot require SRTP on the incoming leg; only the
+# caller's own setting ("media encryption mandatory" in Linphone) does.
+robby_up nosrtp-robby 14 --auto-answer=200
+pj nosrtp-office 8 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 --use-srtp=0 --duration=2 "sip:$NUMBER@$DOMAIN" || true
+wait || true
 compose logs --no-color b2bua > "$OUT/b2bua.log" 2>&1 || true
 
 # 6. Device limit (MAX_CONTACTS_PER_ACCOUNT=2): three devices of "mobile", one
@@ -441,6 +448,7 @@ reason() { grep -m1 -oE 'DISCONNECTED \[reason=[0-9]+[^]]*' "$1" 2>/dev/null | s
   echo "  office-phone hangs up while robby rings: office-phone $(reason "$OUT/cancel-office-pjsua.log"), robby got $(grep -m1 -E '^CANCEL sip:' "$OUT/cancel-robby-pjsua.log" | cut -d' ' -f1 || true) -> $(reason "$OUT/cancel-robby-pjsua.log")"
   echo "  robby offline -> office-phone gets: $(reason "$OUT/offline-office-pjsua.log")"
   echo "  robby dials $NUMBER -> $(reason "$OUT/loop-robby-tx-pjsua.log"); INVITEs at robby's other device: $(grep -c '^INVITE sip:' "$OUT/loop-robby-rx-pjsua.log" || true)"
+  echo "  known limit, caller without SRTP: office-phone $(grep -m1 -oE 'SRTP status: [A-Za-z ]+' "$OUT/nosrtp-office-pjsua.log" || true), call $(reason "$OUT/nosrtp-office-pjsua.log"); robby $(grep -m1 -oE 'SRTP status: [A-Za-z]+' "$OUT/nosrtp-robby-pjsua.log" || true)"
   echo "  B2BUA state: $(tr -d ' \n' < "$OUT/b2bua-info.json" | cut -c1-200)"
   echo
   echo "[device limit: MAX_CONTACTS_PER_ACCOUNT=2, devices 1, 2, 3 of mobile registered in this order]"

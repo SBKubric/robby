@@ -2,6 +2,8 @@
 ## The entrypoint renders this template into /run/flexisip/flexisip.conf;
 ## @NAME@ placeholders come from the environment (see ../.env.example).
 ## Anything not set here keeps Flexisip's default (`flexisip --dump-default all`).
+## One file for both servers: the proxy (service "flexisip", --server proxy)
+## and the B2BUA (service "b2bua", --server b2bua); each reads its sections.
 
 [global]
 default-servers=proxy
@@ -9,7 +11,10 @@ log-level=@LOG_LEVEL@
 log-directory=/var/opt/belledonne-communications/log/flexisip
 # SIP over TLS on 5061. maddr is the bind address; the host part is the public
 # name that goes into Record-Route, so clients can verify the certificate.
-transports=sips:@SIP_DOMAIN@:5061;maddr=@BIND_ADDRESS@@EXTRA_TRANSPORTS@
+# The last one is internal: plain SIP/TCP on the host's address on the
+# B2BUA's Docker network (@B2BUA_PROXY_IP@), only for the B2BUA (it is not
+# reachable from the internet; SDES keys between the two stay on this host).
+transports=sips:@SIP_DOMAIN@:5061;maddr=@BIND_ADDRESS@@EXTRA_TRANSPORTS@ sip:@B2BUA_PROXY_IP@:5070;transport=tcp
 aliases=@SIP_DOMAIN@ localhost
 tls-certificates-file=/etc/flexisip/tls/cert.pem
 tls-certificates-private-key=/etc/flexisip/tls/key.pem
@@ -41,8 +46,13 @@ enabled=true
 # Digest authentication against the accounts file (hashes only, written by
 # robby-reload-accounts from the "accounts" secret). Requests whose From domain
 # is not @SIP_DOMAIN@ are refused.
+# The one trusted host is the B2BUA (its fixed address on its own Docker
+# network): its second leg keeps the caller in From (office-phone), and it has
+# no password for that. Trust is by the real source address (Via "received"),
+# so nobody outside this host can claim it.
 [module::Authentication]
 enabled=true
+trusted-hosts=@B2BUA_IP@
 auth-domains=@SIP_DOMAIN@
 realm=@SIP_DOMAIN@
 available-algorithms=SHA-256 MD5
@@ -101,14 +111,26 @@ inactivity-period=300
 enabled=true
 default-transport=tls
 
+# Calls to a phone number go to the B2BUA (service "b2bua", sip-bridge below),
+# which calls the account "robby" with the number in X-Robby-Number.
+# The module sits after Authentication and Authorization, so only an
+# authenticated account of @SIP_DOMAIN@ gets here. It adds a Route to the B2BUA
+# (a new hop, no "482 Loop Detected") for INVITE and CANCEL that pass the filter:
+#   - Request-URI @SIP_DOMAIN@ with a user part of 3-15 digits, optional '+';
+#   - not from "robby": Robby must not call itself through the B2BUA; its
+#     number calls get normal routing, i.e. 404 (no such account).
+# The B2BUA's own INVITEs carry its User-Agent ([b2bua-server] user-agent) and
+# are never sent back to it.
+[module::B2bua]
+enabled=true
+filter=is_request && request.uri.domain == '@SIP_DOMAIN@' && request.uri.user regex '\+?[0-9]{3,15}' && from.uri.user != 'robby'
+b2bua-server=sip:@B2BUA_IP@:6067;transport=tcp
+
 # Everything below is not used by the bridge channel.
 [module::Presence]
 enabled=false
 
 [module::RegEvent]
-enabled=false
-
-[module::B2bua]
 enabled=false
 
 [module::PushNotification]
@@ -125,3 +147,26 @@ enabled=false
 
 [inter-domain-connections]
 accept-domain-registrations=false
+
+# The B2BUA server (flexisip --server b2bua, service "b2bua"): a SIP user agent
+# (liblinphone) in its own container on a private Docker network. It answers
+# the caller's leg only after Robby answers, and decrypts / re-encrypts the
+# audio (SDES-SRTP on both legs).
+[b2bua-server]
+application=sip-bridge
+# Liblinphone listens on all addresses of the container (the host part is not
+# used for binding); the container publishes no ports.
+transport=sip:@B2BUA_IP@:6067;transport=tcp
+outbound-proxy=sip:@B2BUA_PROXY_IP@:5070;transport=tcp
+data-directory=/var/opt/belledonne-communications/lib/flexisip/b2bua
+# Media goes through the proxy's MediaRelay on both legs (it handles the
+# clients' NAT), so the B2BUA needs no ICE and no public address.
+enable-ice=false
+# G.711 mu-law on both legs: no transcoding, the B2BUA forwards payloads
+# (still decrypting and re-encrypting SRTP per leg).
+audio-codec=PCMU/8000
+no-rtp-timeout=30
+max-calls=@B2BUA_MAX_CALLS@
+
+[b2bua-server::sip-bridge]
+providers=/run/flexisip/sip-bridge.json

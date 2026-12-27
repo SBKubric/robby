@@ -2,11 +2,17 @@ package com.sbkubric.robby.core.engine
 
 import com.sbkubric.robby.core.applet.BatteryState
 import com.sbkubric.robby.core.applet.CallState
+import com.sbkubric.robby.core.applets.LiveCall
 import java.time.Duration
 import java.time.Instant
 
-/** Something a trigger reported: its id, the values of its variables (e.g. `sms.sender`) and when it happened. */
-data class Event(val triggerId: String, val values: Map<String, String>, val time: Instant)
+/** Something a trigger reported. [liveCall] stays in this process, never in the variables or a run. */
+data class Event(
+    val triggerId: String,
+    val values: Map<String, String>,
+    val time: Instant,
+    val liveCall: LiveCall? = null,
+)
 
 /** Port: performs one applet action (e.g. `telegram.send`) with its params already rendered. */
 fun interface ActionPerformer {

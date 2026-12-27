@@ -1,0 +1,8 @@
+/build/
+/build-host/
+/build-trace/
+/build-coex/
+/build-coexlab/
+/build-rfcommlab/
+/sdkconfig
+/sdkconfig.old

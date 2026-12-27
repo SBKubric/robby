@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lab_title">Стенд RFCOMM</string>
+    <string name="lab_intro">Измеряет обмен с лабораторной прошивкой внешнего модуля. Звук не передаётся. Пока открыт этот экран или идёт серия, мост в Robby Lab приостановлен. Если уйти с экрана, серия остановится; погасить экран и ответить на звонок можно. В обычном Robby на этом телефоне-сервере выключите мост вручную.</string>
+
+    <string name="lab_sound_title">Звук моста</string>
+    <string name="lab_sound_hint">Действует только в этой сборке. Окно применяется, когда мост откроет канал снова: уйдите с этого экрана.</string>
+    <string name="lab_window">Окно, кадров</string>
+    <string name="lab_boost">Усиление звука к телефону</string>
+    <string name="lab_boost_value">%1$s дБ</string>
+    <string name="lab_bridge_paused">Приостановлен: открыт стенд RFCOMM</string>
+    <string name="lab_bridge_held">Мост: приостановлен</string>
+    <string name="lab_bridge_stuck">Мост не освободил внешний модуль вовремя, стенд им пользоваться не может. Нужен перезапуск приложения: остановите Robby Lab в настройках Android и откройте экран снова.</string>
+    <string name="lab_bridge_releasing">Мост: останавливается…</string>
+    <string name="lab_no_permission">Нужен доступ к Bluetooth.</string>
+    <string name="lab_no_module">Внешний модуль не выбран. Выберите его в Robby Lab: «Настройки → Активные апплеты → Мост звонка». Мост включать не нужно.</string>
+    <string name="lab_hfp_on">Внешний модуль: подключён как гарнитура</string>
+    <string name="lab_hfp_off">Внешний модуль: не подключён как гарнитура</string>
+    <string name="lab_sco_on">Канал звонка (SCO): активен</string>
+    <string name="lab_sco_off">Канал звонка (SCO): не активен</string>
+
+    <string name="lab_hold_acl">Удерживать активный режим Bluetooth</string>
+    <string name="lab_base">База без звонка</string>
+    <string name="lab_full">Полный прогон</string>
+    <string name="lab_stop">Стоп</string>
+    <string name="lab_save">Сохранить отчёт</string>
+    <string name="lab_saved_at">Последний отчёт записан: %1$s</string>
+    <string name="lab_save_done">Отчёт сохранён.</string>
+    <string name="lab_save_failed">Не удалось сохранить отчёт. Выберите другое место.</string>
+
+    <string name="lab_phase_starting">Готовлю канал</string>
+    <string name="lab_phase_connecting">Подключаюсь к внешнему модулю</string>
+    <string name="lab_phase_waiting">Жду звонок. Ответьте на телефоне-сервере и не вешайте трубку.</string>
+    <string name="lab_phase_waiting_base">Жду состояние внешнего модуля</string>
+    <string name="lab_phase_pause">Пауза между прогонами</string>
+    <string name="lab_phase_reopening">Канал оборвался. Пробую открыть его ещё раз.</string>
+    <string name="lab_phase_running">Прогон %1$d из %2$d: режим %3$d, %4$d из %5$d с</string>
+    <string name="lab_live">Отправлено %1$d, принято %2$d, пропущено %3$s, в очереди %4$d, RTT p95 %5$d мс</string>
+
+    <string name="lab_end_done">Серия завершена.</string>
+    <string name="lab_end_stopped">Серия остановлена вручную.</string>
+    <string name="lab_end_sco_lost">Канал звонка (SCO) потерян. Серия прервана, завершённые прогоны сохранены.</string>
+    <string name="lab_end_sco_up">Идёт звонок. Базу снимают без него.</string>
+    <string name="lab_end_link">Канал к внешнему модулю оборвался. Серия прервана, завершённые прогоны сохранены.</string>
+    <string name="lab_end_link_reopened">Повторное подключение удалось.</string>
+    <string name="lab_end_link_failed">Повторное подключение не удалось.</string>
+    <string name="lab_end_no_call">Звонка не было 10 минут. Запустите серию снова.</string>
+    <string name="lab_end_no_link">Нет связи с внешним модулем. Проверьте прошивку и подключение Bluetooth.</string>
+    <string name="lab_end_no_state">Модуль с обычной прошивкой: стенд недоступен.</string>
+    <string name="lab_end_silent">Внешний модуль не сообщил своё состояние. Проверьте прошивку.</string>
+    <string name="lab_bad_record">Внешний модуль прислал неизвестные данные, поэтому телефон-сервер закрыл канал. Проверьте прошивку.</string>
+
+    <string name="lab_table">Прогоны, худшее из двух сторон</string>
+    <string name="lab_col_mode">Режим</string>
+    <string name="lab_col_time">Время, с</string>
+    <string name="lab_col_records">Отпр. / прин.</string>
+    <string name="lab_col_skipped">Пропуски</string>
+    <string name="lab_col_rtt">RTT p50 / p95 / p99 / max, мс</string>
+    <string name="lab_col_gap">Промежуток, мс</string>
+    <string name="lab_col_depth">Очередь</string>
+    <string name="lab_col_verdict">Вердикт</string>
+    <string name="lab_cell_pair">%1$d / %2$d</string>
+    <string name="lab_cell_rtt">%1$d / %2$d / %3$d / %4$d</string>
+    <string name="lab_grade_a">A</string>
+    <string name="lab_grade_b">B</string>
+    <string name="lab_grade_fail">нет</string>
+    <string name="lab_grade_none">без оценки</string>
+    <string name="lab_run_lost">нет, обрыв</string>
+    <string name="lab_run_aborted">прерван</string>
+    <string name="lab_run_no_stats">нет STATS</string>
+    <string name="lab_run_no_ack">нет ACK</string>
+    <string name="lab_run_rejected">отклонён</string>
+
+    <string name="lab_verdict">Вердикт серии: %1$s</string>
+    <string name="lab_verdict_fit">годится</string>
+    <string name="lab_verdict_compressed">нужен сжатый формат</string>
+    <string name="lab_verdict_unfit">не годится</string>
+    <string name="lab_verdict_insufficient">данных мало, решающие прогоны не завершены</string>
+    <string name="lab_verdict_base">не выносится, это база без звонка</string>
+    <string name="lab_note_trace">Ошибки целостности и записи на стороне внешнего модуля видны только в его трассе UART. Проверьте их перед решением.</string>
+    <string name="lab_note_sniff">Bluetooth переходил в режим экономии (sniff). Если порог не пройден, повторите серию с флажком «Удерживать активный режим Bluetooth».</string>
+</resources>

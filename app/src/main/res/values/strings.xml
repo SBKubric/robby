@@ -72,6 +72,8 @@
     <string name="problem_no_name">Введите название сценария.</string>
     <string name="problem_no_trigger">Выберите триггер: без него сценарий не знает, когда срабатывать.</string>
     <string name="problem_no_actions">Добавьте хотя бы одно действие.</string>
+    <string name="problem_live_action">Для этого действия выберите триггер «%1$s». Остальные действия вынесите в отдельный сценарий.</string>
+    <string name="problem_live_test">Тест недоступен: действие выполняется только в момент события.</string>
     <string name="problem_empty_text">У действия пустой текст.</string>
     <string name="problem_unknown">Этих элементов нет в приложении: %1$s. Уберите их.</string>
     <string name="problem_invalid">Проверьте поля: %1$s.</string>

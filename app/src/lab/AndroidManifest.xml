@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application
+        android:name=".lab.LabApplication"
+        tools:replace="android:name">
+
+        <!-- The RFCOMM hardware stand: a second launcher icon of the lab build only, in a task of its own. -->
+        <activity
+            android:name=".lab.LabActivity"
+            android:exported="true"
+            android:label="@string/lab_title"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.sbkubric.robby.lab.stand">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

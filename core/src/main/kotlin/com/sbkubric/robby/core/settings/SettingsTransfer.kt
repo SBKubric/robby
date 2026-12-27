@@ -31,6 +31,8 @@ class ImportSettings(
     private val validator: ScenarioValidator,
     private val catalog: AppletCatalog,
     private val delivery: DeliverRuns,
+    /** Revoke live controls before waiting on a potentially busy delivery queue. */
+    private val resetLive: suspend () -> Unit = {},
     private val connectors: ConnectorSetup,
 ) {
     sealed interface Read {
@@ -76,6 +78,7 @@ class ImportSettings(
      * and cancels the pending runs: they belong to the scenarios being replaced, even one with the same id.
      */
     suspend fun apply(plan: Plan) {
+        resetLive()
         delivery.cancelPending(RunReason.SETTINGS_IMPORTED)
         scenarios.replaceAll(plan.scenarios)
         phoneName.setCustomName(plan.serverPhoneName)

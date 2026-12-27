@@ -13,9 +13,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -29,11 +34,22 @@ import com.sbkubric.robby.ui.BadgeTone
 import com.sbkubric.robby.ui.StatusBadge
 import com.sbkubric.robby.ui.appContainer
 import com.sbkubric.robby.ui.connectorStateLabel
+import kotlinx.coroutines.launch
 
-/** Only the applets that need setup: in this slice, the Telegram connector. */
+/** Local entry point for applets that require configuration. */
 @Composable
 fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
     val container = appContainer()
+    val calls by container.callSettings.state.collectAsState()
+    val callStatus by container.callStatus.collectAsState()
+    var settingUpCalls by remember { mutableStateOf(false) }
+    var disablingCalls by remember { mutableStateOf(false) }
+    var callError by remember { mutableStateOf<Int?>(null) }
+    val scope = rememberCoroutineScope()
+    if (settingUpCalls) {
+        CallSettingsScreen(container.callSettings, callStatus) { settingUpCalls = false }
+        return
+    }
     val state by container.telegram.state.collectAsState(initial = ConnectorState.NOT_CONFIGURED)
     val settings by container.telegram.settings.collectAsState()
     val broken by container.telegram.brokenReason.collectAsState()
@@ -57,6 +73,34 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
                         problem = broken?.takeIf { state == ConnectorState.BROKEN }?.let { stringResource(R.string.applets_broken_reason, it) },
                         onSetup = onSetupTelegram,
                     )
+                }
+            }
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.calls_title), style = MaterialTheme.typography.titleMedium)
+                    val configuration = calls.settings
+                    val enabled = configuration?.enabled == true
+                    Text(stringResource(when {
+                        !calls.loaded -> R.string.calls_loading
+                        enabled -> R.string.calls_on
+                        else -> R.string.calls_off
+                    }))
+                    CallReadiness(callStatus, calls)
+                    if (calls.storageError) CallError(R.string.calls_error_storage) else callError?.let { CallError(it) }
+                    Button(onClick = {
+                        callError = null
+                        settingUpCalls = true
+                    }, enabled = calls.loaded && !disablingCalls) { Text(stringResource(R.string.calls_setup)) }
+                    if (configuration != null && enabled) {
+                        TextButton(onClick = {
+                            val revision = calls.revision
+                            disablingCalls = true
+                            scope.launch {
+                                callError = container.callSettings.save(revision, configuration.copy(enabled = false)).messageId()
+                                disablingCalls = false
+                            }
+                        }, enabled = !disablingCalls) { Text(stringResource(R.string.calls_disable)) }
+                    }
                 }
             }
         }

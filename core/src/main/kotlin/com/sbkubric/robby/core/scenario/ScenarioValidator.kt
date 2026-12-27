@@ -5,11 +5,16 @@ import com.sbkubric.robby.core.applet.ParamSpec
 import com.sbkubric.robby.core.template.CommonVariables
 import com.sbkubric.robby.core.template.Template
 
-/** Why a scenario cannot be saved. */
+/** Why a scenario cannot be saved or tested. */
 sealed interface ScenarioProblem {
     data object NoName : ScenarioProblem
     data object NoTrigger : ScenarioProblem
     data object NoActions : ScenarioProblem
+
+    /** A live action needs its own scenario with this trigger. */
+    data class LiveActionRequires(val triggerId: String) : ScenarioProblem
+
+    data object LiveActionNotTestable : ScenarioProblem
 
     /** An action's template text is empty. */
     data object EmptyText : ScenarioProblem
@@ -26,6 +31,10 @@ sealed interface ScenarioProblem {
     /** A param of the trigger, a condition or an action: its element id and key. */
     data class ParamRef(val elementId: String, val key: String)
 }
+
+/** Detect a live action anywhere, even in a malformed scenario with several steps. */
+fun AppletCatalog.liveTriggerId(actions: List<Action>): String? =
+    actions.firstNotNullOfOrNull { action(it.id)?.liveTriggerId }
 
 /** The rules a scenario must pass before it is saved. */
 class ScenarioValidator(private val catalog: AppletCatalog) {
@@ -46,6 +55,11 @@ class ScenarioValidator(private val catalog: AppletCatalog) {
             draft.conditions.map { it.id }.filter { catalog.condition(it) == null } +
             draft.actions.map { it.id }.filter { catalog.action(it) == null }
         if (unknown.isNotEmpty()) problems += ScenarioProblem.UnknownElements(unknown.toSet())
+
+        val liveTrigger = catalog.liveTriggerId(draft.actions)
+        if (liveTrigger != null && (draft.trigger?.id != liveTrigger || draft.actions.size != 1)) {
+            problems += ScenarioProblem.LiveActionRequires(liveTrigger)
+        }
 
         val texts = templateTexts(draft)
         if (texts.any { it.isBlank() }) problems += ScenarioProblem.EmptyText

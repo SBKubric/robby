@@ -52,7 +52,7 @@ class DeliverRuns(
      * Returns when the next pass is due (the earliest next attempt), or `null` if nothing waits.
      */
     suspend operator fun invoke(networkReturned: Boolean = false): Instant? = passing.withLock {
-        val queues = withoutCancelled(log.pending()).groupBy { queueOf(it) }.values
+        val queues = queueable(log.pending()).groupBy { queueOf(it) }.values
         coroutineScope { queues.map { queue -> async { deliver(queue, networkReturned) } }.awaitAll() }
             .filterNotNull()
             .minOrNull()
@@ -66,8 +66,8 @@ class DeliverRuns(
         log.pending().forEach { log.update(it.finish(RunStatus.CANCELLED, null, reason)) }
     }
 
-    /** Cancels the runs whose scenario is switched off or gone; returns the others. A test run is never cancelled so. */
-    private suspend fun withoutCancelled(pending: List<Run>): List<Run> {
+    /** Cancel disabled/deleted scenarios and reject stale live snapshots before any queue or retry deadline. */
+    private suspend fun queueable(pending: List<Run>): List<Run> {
         if (pending.isEmpty()) return pending
         val current = scenarios.all().associateBy { it.id }
         return pending.filter { run ->
@@ -76,9 +76,20 @@ class DeliverRuns(
                 false -> RunReason.SCENARIO_DISABLED
                 true -> null
             }
-            if (reason != null) log.update(run.finish(RunStatus.CANCELLED, null, reason))
-            reason == null
+            when {
+                reason != null -> log.update(run.finish(RunStatus.CANCELLED, null, reason))
+                !run.actions.all(::canQueue) ->
+                    log.update(run.finish(RunStatus.FAILED, "Действие нельзя выполнить из очереди."))
+                else -> return@filter true
+            }
+            false
         }
+    }
+
+    /** A performer alone is not proof that an old action may run from a snapshot. */
+    private fun canQueue(action: RunAction): Boolean {
+        val spec = catalog.action(action.id) ?: return false
+        return spec.liveTriggerId == null
     }
 
     /** Delivers one queue in order up to the first run that has to wait; returns when that one is due. */

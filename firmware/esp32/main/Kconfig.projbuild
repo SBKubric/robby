@@ -1,0 +1,26 @@
+menu "Robby module"
+config ROBBY_LED
+    bool "Use GPIO2 LED (required to compare codes for new pairing)"
+    default y
+
+config ROBBY_TRACE
+    bool "Enable Robby diagnostic trace on UART0 TX"
+    default n
+    help
+        Record integer-only call and link events. A separate low-priority task
+        writes them to UART0; the ESP-IDF and bootloader consoles stay disabled.
+
+config ROBBY_TRACE_UART_BAUDRATE
+    int "Robby UART0 trace baud rate"
+    depends on ROBBY_TRACE
+    range 9600 115200
+    default 115200
+
+config ROBBY_RFCOMM_LAB
+    bool "Use SPP for the RFCOMM throughput experiment instead of Wire"
+    depends on ROBBY_TRACE
+    default n
+    help
+        No provisioning or call commands; use synthetic RFCOMM records and
+        SCO silence.
+endmenu

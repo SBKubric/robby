@@ -7,6 +7,7 @@ import com.sbkubric.robby.core.log.RunStatus
 import com.sbkubric.robby.core.scenario.ScenarioDraft
 import com.sbkubric.robby.core.scenario.ScenarioProblem
 import com.sbkubric.robby.core.scenario.ScenarioValidator
+import com.sbkubric.robby.core.scenario.liveTriggerId
 import com.sbkubric.robby.core.template.CommonVariables
 import java.time.Clock
 
@@ -27,13 +28,14 @@ class TestScenario(
         /** The test run, with its id; delivery has yet to perform it. */
         data class Recorded(val run: Run) : Result
 
-        /** The draft could not be saved as it is, so it is not tested either. */
+        /** The draft is invalid or requires a real event. */
         data class Invalid(val problems: List<ScenarioProblem>) : Result
     }
 
     suspend operator fun invoke(draft: ScenarioDraft): Result {
         val problems = validator.validate(draft)
         if (problems.isNotEmpty()) return Result.Invalid(problems)
+        if (catalog.liveTriggerId(draft.actions) != null) return Result.Invalid(listOf(ScenarioProblem.LiveActionNotTestable))
         val trigger = checkNotNull(draft.trigger?.let { catalog.trigger(it.id) })
         val time = clock.instant()
         val values = trigger.variables.associate { it.name to it.sample } +

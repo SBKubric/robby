@@ -22,5 +22,5 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
 
       - name: Test :core and build debug APK
-        run: ./gradlew :core:test :app:assembleDebug
+        run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
 

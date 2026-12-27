@@ -38,6 +38,7 @@ class RobbyService : Service() {
     }
 
     override fun onDestroy() {
+        appContainer.calls.stop()
         battery?.unregister(this)
         battery = null
         appContainer.delivery.stop()
@@ -53,6 +54,7 @@ class RobbyService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        appContainer.calls.start()
         return START_STICKY
     }
 

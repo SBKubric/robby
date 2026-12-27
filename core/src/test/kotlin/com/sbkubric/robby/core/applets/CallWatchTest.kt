@@ -6,10 +6,19 @@ import com.sbkubric.robby.core.applet.CallState.IDLE
 import com.sbkubric.robby.core.applet.CallState.OFFHOOK
 import com.sbkubric.robby.core.applet.CallState.RINGING
 import com.sbkubric.robby.core.engine.ContactNames
+import com.sbkubric.robby.core.engine.Event
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class CallWatchTest {
 
@@ -18,6 +27,141 @@ class CallWatchTest {
     private val contacts = ContactNames { number -> mapOf("+79161234567" to "Мама")[number] }
 
     private fun watch() = CallWatch(store, contacts)
+
+    private var elapsed = 1200L
+
+    private fun CallWatch.receive(state: CallState, number: String? = null) =
+        receive(state, number, start, numberExpected = true) { elapsed }
+
+    @Test
+    fun `live incoming dates from the first ringing even when the number and processing are delayed`() = runBlocking {
+        val watch = watch()
+        val first = watch.receive(RINGING)
+        elapsed += 500
+        val withNumber = watch.receive(RINGING, "900")
+        elapsed += 700
+        assertTrue(first().isEmpty())
+        val event = withNumber().single()
+        assertEquals(CallApplet.INCOMING, event.triggerId)
+        val call = assertNotNull(event.liveCall)
+        assertEquals(1L, call.id)
+        assertEquals(1200L, call.sinceMillis)
+        assertTrue(watch.isCurrent(call))
+    }
+
+    @Test
+    fun `hangup or local answer revokes at receipt and the same caller cannot revive the marker`() = runBlocking {
+        val watch = watch()
+        for (end in listOf(IDLE, OFFHOOK)) {
+            val call = assertNotNull(watch.receive(RINGING, "900")().single().liveCall)
+            val finish = watch.receive(end)
+            assertFalse(watch.isCurrent(call))
+            val events = finish()
+            if (end == IDLE) {
+                assertEquals(CallApplet.MISSED, events.single().triggerId)
+                assertNull(events.single().liveCall)
+            } else {
+                assertTrue(events.isEmpty())
+                watch.receive(IDLE)()
+            }
+            val next = assertNotNull(watch.receive(RINGING, "900")().single().liveCall)
+            assertTrue(next.id > call.id)
+            assertFalse(watch.isCurrent(call))
+            assertTrue(watch.isCurrent(next))
+            watch.receive(IDLE)()
+        }
+    }
+
+    @Test
+    fun `an answer and a new ring during contact lookup leave the delayed incoming without a marker`() = runBlocking {
+        val lookup = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val watch = CallWatch(store) {
+            lookup.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+            "Мама"
+        }
+        val first = watch.receive(RINGING, "900")
+        val delayed = async(Dispatchers.IO) { first().single() }
+        assertTrue(lookup.await(5, TimeUnit.SECONDS))
+        val answer = watch.receive(OFFHOOK)
+        val idle = watch.receive(IDLE)
+        elapsed += 1000
+        val next = watch.receive(RINGING, "900")
+        resume.countDown()
+        val event = delayed.await()
+        assertEquals(CallApplet.INCOMING, event.triggerId)
+        assertEquals("Мама", event.values[CallApplet.CONTACT])
+        assertNull(event.liveCall)
+        assertTrue(answer().isEmpty())
+        assertTrue(idle().isEmpty())
+        val call = assertNotNull(next().single().liveCall)
+        assertEquals(elapsed, call.sinceMillis)
+        assertTrue(watch.isCurrent(call))
+    }
+
+    @Test
+    fun `only ringing from idle is live, not call waiting or incoming reported at the end`() = runBlocking {
+        val watch = watch()
+        watch.receive(OFFHOOK)()
+        watch.receive(RINGING)()
+        val waiting = watch.receive(RINGING, "900")().single()
+        assertEquals(CallApplet.INCOMING, waiting.triggerId)
+        assertNull(waiting.liveCall)
+        watch.receive(IDLE)()
+        for (end in listOf(IDLE, OFFHOOK)) {
+            watch.receive(RINGING)()
+            val late = watch.receive(end)()
+            assertEquals(CallApplet.INCOMING, late.first().triggerId)
+            assertTrue(late.all { it.liveCall == null })
+        }
+    }
+
+    @Test
+    fun `neither a restored nor a stale ringing record grants a live marker when the number arrives`() = runBlocking {
+        for (age in listOf(1L, CallWatch.RINGING_LIMIT.seconds + 1)) {
+            watch().onReading(RINGING, null, start.minusSeconds(age), numberExpected = true)
+            val restarted = watch()
+            restarted.receive(RINGING)()
+            val event = restarted.receive(RINGING, "900")().single()
+            assertEquals(CallApplet.INCOMING, event.triggerId)
+            assertNull(event.liveCall)
+            assertEquals(CallApplet.MISSED, restarted.receive(IDLE)().single().triggerId)
+            assertNotNull(restarted.receive(RINGING, "900")().single().liveCall)
+            restarted.receive(IDLE)()
+        }
+    }
+
+    @Test
+    fun `a lost end broadcast cannot keep a marker live past the monotonic ringing limit`() = runBlocking {
+        val watch = watch()
+        val call = assertNotNull(watch.receive(RINGING, "900")().single().liveCall)
+        elapsed += CallWatch.RINGING_LIMIT.toMillis() + 1
+        assertFalse(watch.isCurrent(call))
+        watch.receive(IDLE)()
+        watch.receive(RINGING)()
+        val delayed = watch.receive(RINGING, "900")
+        elapsed += CallWatch.RINGING_LIMIT.toMillis() + 1
+        val event = delayed().single()
+        assertEquals(CallApplet.INCOMING, event.triggerId)
+        assertNull(event.liveCall)
+    }
+
+    @Test
+    fun `hangup while saving the ringing keeps both events but neither is live`() = runBlocking {
+        lateinit var watch: CallWatch
+        lateinit var finish: suspend () -> List<Event>
+        val slowStore = object : CallWatchStore by store {
+            override fun save(ringing: CallWatch.Ringing?) {
+                if (ringing != null) finish = watch.receive(IDLE)
+                store.save(ringing)
+            }
+        }
+        watch = CallWatch(slowStore, contacts)
+        val events = watch.receive(RINGING, "900")() + finish()
+        assertEquals(listOf(CallApplet.INCOMING, CallApplet.MISSED), events.map { it.triggerId })
+        assertTrue(events.all { it.liveCall == null })
+    }
 
     /** A broadcast: the state, the number it carries (`null`: none) and its time in seconds after [start]. */
     private data class Reading(val state: CallState, val number: String? = null, val second: Long = 0)

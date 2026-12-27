@@ -49,7 +49,7 @@ jobs:
           ROBBY_KEY_ALIAS: ${{ secrets.ROBBY_KEY_ALIAS }}
           ROBBY_KEY_PASSWORD: ${{ secrets.ROBBY_KEY_PASSWORD }}
         run: >
-          ./gradlew :core:test :app:assembleRelease
+          ./gradlew :core:test :app:testDebugUnitTest :app:assembleRelease
           -Probby.versionName=${{ steps.version.outputs.name }}
           -Probby.versionCode=${{ steps.version.outputs.code }}
 

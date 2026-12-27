@@ -10,8 +10,12 @@ import com.sbkubric.robby.core.log.RunStatus
 import com.sbkubric.robby.core.scenario.Action
 import com.sbkubric.robby.core.scenario.Scenario
 import com.sbkubric.robby.core.scenario.ScenarioRepository
+import com.sbkubric.robby.core.scenario.ScenarioSnapshot
+import com.sbkubric.robby.core.scenario.ScenarioValidator
+import com.sbkubric.robby.core.scenario.liveTriggerId
 import com.sbkubric.robby.core.template.CommonVariables
 import com.sbkubric.robby.core.template.Template
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Clock
@@ -20,8 +24,8 @@ import java.time.Duration
 /**
  * The engine's decision: an event runs every enabled scenario whose trigger it matches and whose filters it passes.
  * Each such scenario becomes a [Run]: a condition that is not met, or the scenario's pause, skips it;
- * otherwise it is recorded as [RunStatus.PENDING] with a snapshot of its actions, rendered with the event's variables,
- * for [DeliverRuns] to perform. Nothing here waits for the network, so a broadcast receiver can call it directly.
+ * otherwise its rendered actions are queued for [DeliverRuns] or handed directly to [LiveActionPort].
+ * Nothing here waits for the network, so a broadcast receiver can call it directly.
  * Every run goes to the activity log, skipped ones too; filtered-out events are not logged.
  */
 class HandleEvent(
@@ -32,22 +36,38 @@ class HandleEvent(
     private val battery: BatteryStateProvider,
     private val call: CallStateProvider,
     private val clock: Clock,
+    private val live: LiveActionPort = LiveActionPort { _, _ -> LiveStart.Rejected("Действие недоступно.") },
 ) {
     // The pause looks at the log and the run is added to it: one decision at a time, so two events at once cannot both pass.
     private val deciding = Mutex()
+    private val validator = ScenarioValidator(catalog)
 
     /** Returns the recorded runs, with their ids. */
     suspend operator fun invoke(event: Event): List<Run> = deciding.withLock { decide(event) }
 
     private suspend fun decide(event: Event): List<Run> {
         val trigger = catalog.trigger(event.triggerId) ?: return emptyList()
-        val matching = scenarios.all()
+        val snapshot = scenarios.snapshot()
+        val matching = snapshot.items
             .filter { it.enabled && it.trigger.id == event.triggerId && trigger.matches(it.trigger.params, event.values) }
         if (matching.isEmpty()) return emptyList()
 
         val state = ServerPhoneState(time = event.time.atZone(clock.zone), battery = battery.batteryState(), call = call.callState())
         val values = event.values + CommonVariables.values(state.time, deviceName.deviceName())
-        val runs = matching.map { scenario ->
+        val (immediate, ordinary) = matching.partition { catalog.liveTriggerId(it.actions) != null }
+        // Only live scenarios compete. An offer consumes this event even if the owner refuses it.
+        var offered = false
+        val runs = immediate.sortedBy { it.id }.map { scenario ->
+            skippedRun(scenario, event, state)?.let { return@map log.add(it) }
+            if (validator.validate(scenario).isNotEmpty()) {
+                log.add(scenario.run(event, RunStatus.SKIPPED, "Исправьте ошибки в сценарии."))
+            } else if (offered) {
+                log.add(scenario.run(event, RunStatus.SKIPPED, "Для этого события выбран другой сценарий."))
+            } else {
+                offered = true
+                startLive(event, scenario, catalog.snapshot(scenario.actions, values), snapshot)
+            }
+        } + ordinary.map { scenario ->
             log.add(
                 skippedRun(scenario, event, state)
                     ?: scenario.run(event, RunStatus.PENDING, actions = catalog.snapshot(scenario.actions, values)),
@@ -55,6 +75,23 @@ class HandleEvent(
         }
         log.prune(olderThan = clock.instant().minus(LOG_MAX_AGE), keepNewest = LOG_MAX_RUNS)
         return runs
+    }
+
+    private suspend fun startLive(event: Event, scenario: Scenario, actions: List<RunAction>, snapshot: ScenarioSnapshot): Run {
+        // Even a crash between recording and handoff must never leave work for DeliverRuns.
+        val guard = log.add(scenario.run(event, RunStatus.FAILED, "Выполнение действия прервано.", actions = actions))
+        val start = try {
+            snapshot.ifCurrent(scenario.id) { live.tryStart(event, guard) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return guard // Ownership is uncertain. Don't retry or overwrite a possible result.
+        }
+        return when (start) {
+            null -> guard.copy(status = RunStatus.CANCELLED, message = "Сценарий изменён.").also { log.update(it) }
+            LiveStart.Accepted -> guard
+            is LiveStart.Rejected -> guard.copy(message = start.reason).also { log.update(it) }
+        }
     }
 
     /** A skipped run if a condition is not met (the first one, in order) or the scenario is within its pause. */

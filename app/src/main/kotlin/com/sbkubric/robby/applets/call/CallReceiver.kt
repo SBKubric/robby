@@ -5,9 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.telephony.TelephonyManager
 import com.sbkubric.robby.appContainer
 import com.sbkubric.robby.applets.handleEvents
+import com.sbkubric.robby.core.applet.CallState
 
 /**
  * The Call applet's events: the system's `PHONE_STATE` broadcast (needs `READ_PHONE_STATE`), handed to the
@@ -25,11 +27,15 @@ class CallReceiver : BroadcastReceiver() {
         val state = callStateOf(intent.getStringExtra(TelephonyManager.EXTRA_STATE)) ?: return
         @Suppress("DEPRECATION") // still the only way to get the number without being the call screening app
         val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
-        val numberExpected = context.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+        // OFFHOOK and IDLE revoke the live marker without waiting for a permission check.
+        val numberExpected = state == CallState.RINGING &&
+            context.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
 
         val container = context.appContainer
         val time = container.clock.instant()
+        val phoneIdle = if (state == CallState.IDLE) SystemClock.elapsedRealtime() else null
         val events = container.callReadings.add(state, number, time, numberExpected)
+        phoneIdle?.let(container.calls::phoneIdle)
         handleEvents(container) { events.await() }
     }
 }

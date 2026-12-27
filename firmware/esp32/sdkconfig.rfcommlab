@@ -1,0 +1,3 @@
+# Layer on sdkconfig.defaults and sdkconfig.trace, not sdkconfig.coexlab.
+CONFIG_ROBBY_RFCOMM_LAB=y
+# CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set

@@ -5,6 +5,15 @@ import android.util.Log
 import com.sbkubric.robby.applets.AndroidDeviceName
 import com.sbkubric.robby.applets.battery.BatteryWatchPrefs
 import com.sbkubric.robby.applets.battery.StickyBatteryState
+import com.sbkubric.robby.applets.bridge.CallRuntime
+import com.sbkubric.robby.applets.bridge.CallSettingsStore
+import com.sbkubric.robby.applets.bridge.CallStatus
+import com.sbkubric.robby.applets.bridge.ModuleAccess
+import com.sbkubric.robby.applets.bridge.ServerBridge
+import com.sbkubric.robby.applets.bridge.batteryWarning
+import com.sbkubric.robby.applets.bridge.stuckWarning
+import com.sbkubric.robby.applets.bridge.windowWarning
+import com.sbkubric.robby.applets.module.ModuleTuning
 import com.sbkubric.robby.applets.call.AndroidContactNames
 import com.sbkubric.robby.applets.call.CallReadings
 import com.sbkubric.robby.applets.call.CallWatchPrefs
@@ -18,13 +27,13 @@ import com.sbkubric.robby.applets.telegram.TelegramSettingsStore
 import com.sbkubric.robby.checks.ServerPhoneChecks
 import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applets.BatteryWatch
-import com.sbkubric.robby.core.applets.BuiltInApplets
 import com.sbkubric.robby.core.applets.CallWatch
 import com.sbkubric.robby.core.applets.SystemApplet
 import com.sbkubric.robby.core.applets.TelegramApplet
 import com.sbkubric.robby.core.engine.ConnectorHealth
 import com.sbkubric.robby.core.engine.DeliverRuns
 import com.sbkubric.robby.core.engine.HandleEvent
+import com.sbkubric.robby.core.engine.LiveScenarios
 import com.sbkubric.robby.core.engine.TestScenario
 import com.sbkubric.robby.core.log.ActivityLog
 import com.sbkubric.robby.core.scenario.SaveScenario
@@ -42,12 +51,14 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 
 /** Manual DI: the single place where the app's objects are built and wired. */
-class AppContainer(context: Context) {
+class AppContainer(context: Context, moduleTuning: ModuleTuning) {
     private val appContext = context.applicationContext
 
     val serviceLauncher = ServiceLauncher(appContext)
@@ -58,14 +69,16 @@ class AppContainer(context: Context) {
     )
 
     val clock: Clock = SystemZoneClock
-    val catalog: AppletCatalog = BuiltInApplets.catalog
+    val catalog: AppletCatalog = ServerBridge.catalog
 
     private val database = RobbyDatabase.create(appContext)
-    val scenarios: ScenarioRepository = RoomScenarioRepository(database.scenarios())
+    val scenarios: ScenarioRepository = LiveScenarios(RoomScenarioRepository(database.scenarios())) { id -> calls.cancel(id) }
     val activityLog: ActivityLog = RoomActivityLog(database.runs())
 
     val telegramApi = TelegramApi()
     val telegram = TelegramConnector(telegramApi, TelegramSettingsStore(appContext), appContext)
+    val callSettings = CallSettingsStore(appContext)
+    val callStatus = MutableStateFlow(CallStatus())
 
     val serverPhoneName = ServerPhoneName(appContext, fallback = AndroidDeviceName(appContext))
     val scheduleAlarms = ScheduleAlarms(appContext, scenarios, clock)
@@ -79,6 +92,19 @@ class AppContainer(context: Context) {
      * a new process.
      */
     val callReadings = CallReadings(CallWatch(CallWatchPrefs(appContext), AndroidContactNames(appContext)), appScope)
+
+    internal val calls: CallRuntime = CallRuntime(
+        appScope, callSettings.settings, callStatus, ModuleAccess(appContext)::awakeAllowed,
+        onRestricted = { appScope.launch { activityLog.add(batteryWarning(clock.instant())) } },
+        onStuck = { appScope.launch { activityLog.add(stuckWarning(clock.instant())) } },
+    ) { config, publish ->
+        ServerBridge.open(
+            appContext, config, { callSettings.settings.value === config }, callReadings::isCurrent, publish,
+            windowRefused = { appScope.launch { activityLog.add(windowWarning(clock.instant())) } }, moduleTuning,
+        ) { run ->
+            appScope.launch { activityLog.update(run) }
+        }
+    }
 
     val validator = ScenarioValidator(catalog)
     val saveScenario = SaveScenario(scenarios, validator)
@@ -94,6 +120,7 @@ class AppContainer(context: Context) {
         battery = StickyBatteryState(appContext),
         call = TelephonyCallState(appContext),
         clock = clock,
+        live = calls,
     )
 
     /** The connectors' «Сломан», by connector (applet) id; Telegram is the only connector so far. */
@@ -122,7 +149,10 @@ class AppContainer(context: Context) {
     val delivery = DeliveryLoop(appContext, deliverRuns, scenarios, serviceLauncher, clock)
 
     val exportSettings = ExportSettings(scenarios, serverPhoneName)
-    val importSettings = ImportSettings(scenarios, serverPhoneName, validator, catalog, deliverRuns) { connectorId ->
+    val importSettings = ImportSettings(scenarios, serverPhoneName, validator, catalog, deliverRuns, resetLive = {
+        calls.cancel()
+        callSettings.reset()
+    }) { connectorId ->
         if (connectorId == TelegramApplet.ID) telegram.reset()
     }
 }

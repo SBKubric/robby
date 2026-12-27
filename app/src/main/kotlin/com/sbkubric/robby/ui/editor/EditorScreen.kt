@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,17 +48,21 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sbkubric.robby.R
 import com.sbkubric.robby.applets.AppletPermissions
+import com.sbkubric.robby.applets.bridge.BridgeRecipients
 import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applet.ParamKind
 import com.sbkubric.robby.core.applet.ParamSpec
 import com.sbkubric.robby.core.applet.ParamValues
+import com.sbkubric.robby.core.applets.ExternalModuleApplet
 import com.sbkubric.robby.core.applets.SystemApplet
 import com.sbkubric.robby.core.scenario.Scenario
 import com.sbkubric.robby.core.scenario.ScenarioProblem
+import com.sbkubric.robby.core.scenario.liveTriggerId
 import com.sbkubric.robby.core.template.CommonVariables
 import com.sbkubric.robby.ui.BackTopBar
 import com.sbkubric.robby.ui.appContainer
 import com.sbkubric.robby.ui.cooldownLabel
+import com.sbkubric.robby.ui.settings.CallRecipientsField
 import java.time.DayOfWeek
 
 /** One form «Когда / Если / То» and the scenario's «Пауза». */
@@ -76,6 +81,12 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
     }
     val draft = vm.draft
     val context = LocalContext.current
+    val callSettings by container.callSettings.settings.collectAsState()
+    val sipAccounts = callSettings?.accounts.orEmpty()
+    val callRecipients = remember(sipAccounts) { BridgeRecipients(sipAccounts) }
+    val canSaveBridge = draft.actions.filter { it.id == ExternalModuleApplet.BRIDGE }.all {
+        callRecipients.resolve(it.params[ExternalModuleApplet.RECIPIENTS].orEmpty()).isNotEmpty()
+    }
 
     var picker by rememberSaveable { mutableStateOf<PickerKind?>(null) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
@@ -108,7 +119,9 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
                 title = stringResource(if (vm.isNew) R.string.editor_title_new else R.string.editor_title_edit),
                 onBack = onBack,
                 actions = {
-                    TextButton(onClick = { vm.save(onBack) }, enabled = vm.loaded) { Text(stringResource(R.string.editor_save)) }
+                    TextButton(onClick = { vm.save(onBack) }, enabled = vm.loaded && canSaveBridge) {
+                        Text(stringResource(R.string.editor_save))
+                    }
                 },
             )
         },
@@ -190,11 +203,21 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
                     onButton = { vm.removeAction(index) },
                 ) {
                     spec?.params.orEmpty().forEach { param ->
-                        ParamField(param, action.params[param.key].orEmpty(), variables) { vm.setActionParam(index, param.key, it) }
+                        val value = action.params[param.key].orEmpty()
+                        if (action.id == ExternalModuleApplet.BRIDGE && param.key == ExternalModuleApplet.RECIPIENTS) {
+                            CallRecipientsField(callRecipients, value) { vm.setActionParam(index, param.key, it) }
+                        } else {
+                            ParamField(param, value, variables) { vm.setActionParam(index, param.key, it) }
+                        }
                     }
                 }
             }
-            AddButton(stringResource(R.string.editor_add_action)) { picker = PickerKind.ACTION }
+            val liveTrigger = catalog.liveTriggerId(draft.actions)
+            if (liveTrigger == null) {
+                AddButton(stringResource(R.string.editor_add_action)) { picker = PickerKind.ACTION }
+            } else {
+                Text(stringResource(R.string.problem_live_action, catalog.trigger(liveTrigger)?.label ?: liveTrigger))
+            }
 
             SectionHeader(stringResource(R.string.editor_pause), stringResource(R.string.editor_pause_hint))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -207,8 +230,12 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
                 }
             }
 
-            OutlinedButton(onClick = vm::test, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.editor_test)) }
-            if (vm.tested) {
+            OutlinedButton(onClick = vm::test, enabled = liveTrigger == null, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.editor_test))
+            }
+            if (liveTrigger != null) {
+                Text(stringResource(R.string.problem_live_test), style = MaterialTheme.typography.bodySmall)
+            } else if (vm.tested) {
                 Text(
                     stringResource(R.string.editor_test_done),
                     style = MaterialTheme.typography.bodySmall,
@@ -396,6 +423,10 @@ private fun Problems(problems: List<ScenarioProblem>, catalog: AppletCatalog, tr
                     ScenarioProblem.NoName -> stringResource(R.string.problem_no_name)
                     ScenarioProblem.NoTrigger -> stringResource(R.string.problem_no_trigger)
                     ScenarioProblem.NoActions -> stringResource(R.string.problem_no_actions)
+                    ScenarioProblem.LiveActionNotTestable -> stringResource(R.string.problem_live_test)
+                    is ScenarioProblem.LiveActionRequires -> stringResource(
+                        R.string.problem_live_action, catalog.trigger(problem.triggerId)?.label ?: problem.triggerId,
+                    )
                     ScenarioProblem.EmptyText -> stringResource(R.string.problem_empty_text)
                     is ScenarioProblem.UnknownElements ->
                         stringResource(R.string.problem_unknown, problem.ids.joinToString(", "))

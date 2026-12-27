@@ -153,6 +153,22 @@ class SettingsTransferTest {
     }
 
     @Test
+    fun `live control is revoked before a replacement with the same id becomes visible`() = runBlocking {
+        val phone = Phone(null, bank)
+        val seen = mutableListOf<String>()
+        val transfer = ImportSettings(
+            phone.repository, phone.phoneName, ScenarioValidator(catalog), catalog, phone.delivery,
+            resetLive = { seen += phone.repository.get(bank.id)!!.name },
+        ) { phone.reset += it }
+        val replacement = bank.copy(name = "После импорта")
+        val plan = assertIs<ImportSettings.Read.Ready>(transfer.read(Phone(null, replacement).export())).plan
+        assertEquals(emptyList(), seen)
+        transfer.apply(plan)
+        assertEquals(listOf(bank.name), seen)
+        assertEquals(replacement, phone.repository.get(bank.id))
+    }
+
+    @Test
     fun `pending runs of the replaced scenarios are cancelled, test runs too, and never delivered`() = runBlocking {
         val new = Phone(null, bank.copy(conditions = emptyList()))
         val waiting = new.events(Event("sms.in", mapOf("sms.sender" to "900", "sms.text" to "старое"), clock.now)).single()

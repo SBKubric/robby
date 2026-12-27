@@ -104,6 +104,8 @@ data class ActionSpec(
     val params: List<ParamSpec> = emptyList(),
     /** The template param that carries the message: a late delivery puts «⏱ HH:MM» of the event before it. */
     val messageParam: String? = null,
+    /** If set, only this trigger may start the action, alone, on the original event. Never queued or tested. */
+    val liveTriggerId: String? = null,
 )
 
 /** A parameter of a trigger, condition or action; its value is stored as text. */

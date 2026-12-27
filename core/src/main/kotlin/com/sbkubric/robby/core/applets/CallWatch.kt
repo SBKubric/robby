@@ -36,17 +36,55 @@ class CallWatch(
     data class Ringing(val number: String?, val reported: Boolean, val sinceMillis: Long)
 
     private val mutex = Mutex()
+    private var startedHere: LiveCall? = null
+
+    // The receiver alone writes these. The worker and the service also read the current marker.
+    @Volatile private var live: LiveCall? = null
+    private var nextId = 1L
+    private var previous = CallState.IDLE
+
+    /**
+     * Call serially on receipt, with a monotonic clock (null disables live markers). Run the returned work
+     * once in that same order, off the receiver thread. Revocation never waits for [mutex] or I/O.
+     */
+    fun receive(
+        state: CallState,
+        number: String?,
+        time: Instant,
+        numberExpected: Boolean,
+        elapsedMillis: (() -> Long)?,
+    ): suspend () -> List<Event> {
+        if (state != CallState.RINGING) live = null
+        else if (previous == CallState.IDLE && elapsedMillis != null) live = LiveCall(nextId++, elapsedMillis)
+        previous = state
+        val call = live
+        return { process(state, number, time, numberExpected, call) }
+    }
+
+    /** Recheck immediately before use. This does not replace checking the actual incoming call over HFP. */
+    fun isCurrent(call: LiveCall): Boolean = call.isFresh() && live === call
 
     /**
      * The events of a broadcast of the call [state] at [time], with the [number] it carries (`null` if none).
-     * [numberExpected]: Robby may read numbers, so a broadcast with the number comes too.
+     * [numberExpected]: Robby may read numbers, so a broadcast with the number comes too. Use [receive] for live calls.
      */
-    suspend fun onReading(state: CallState, number: String?, time: Instant, numberExpected: Boolean): List<Event> = mutex.withLock {
+    suspend fun onReading(state: CallState, number: String?, time: Instant, numberExpected: Boolean): List<Event> =
+        receive(state, number, time, numberExpected, elapsedMillis = null)()
+
+    private suspend fun process(
+        state: CallState,
+        number: String?,
+        time: Instant,
+        numberExpected: Boolean,
+        call: LiveCall?,
+    ): List<Event> = mutex.withLock {
         val stored = store.load()
         val ringing = stored?.takeUnless { time.toEpochMilli() - it.sinceMillis > RINGING_LIMIT.toMillis() }
         val events = mutableListOf<Event>()
         val after = when (state) {
             CallState.RINGING -> {
+                // Only a call that started with an empty store can be live, never a restored or stale record.
+                if (ringing == null) startedHere = if (stored == null) call else null
                 val current = ringing ?: Ringing(number = null, reported = false, sinceMillis = time.toEpochMilli())
                 val known = number ?: current.number
                 val report = !current.reported && (known != null || !numberExpected)
@@ -54,13 +92,18 @@ class CallWatch(
                 current.copy(number = known, reported = current.reported || report)
             }
             CallState.OFFHOOK, CallState.IDLE -> {
+                startedHere = null
                 if (ringing != null && !ringing.reported) events += event(CallApplet.INCOMING, ringing.number, time)
                 if (ringing != null && state == CallState.IDLE) events += event(CallApplet.MISSED, ringing.number, time)
                 null
             }
         }
         if (after != stored) store.save(after)
-        events
+        // The call may have ended during contact lookup or persistence. Never borrow a newer call's marker.
+        val incoming = events.singleOrNull()
+        if (incoming?.triggerId == CallApplet.INCOMING && call != null && call === startedHere && isCurrent(call)) {
+            listOf(incoming.copy(liveCall = call))
+        } else events
     }
 
     private fun event(trigger: String, number: String?, time: Instant): Event {

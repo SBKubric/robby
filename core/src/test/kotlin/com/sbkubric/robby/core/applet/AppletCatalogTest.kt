@@ -52,7 +52,21 @@ class AppletCatalogTest {
     fun `applets are offered by the kind of element they have`() {
         assertEquals(listOf("system", "battery", "sms", "call"), catalog.appletsWithTriggers().map { it.id })
         assertEquals(listOf("system", "battery", "call"), catalog.appletsWithConditions().map { it.id })
-        assertEquals(listOf("system", "telegram"), catalog.appletsWithActions().map { it.id })
+        assertEquals(listOf("system", "sms", "telegram"), catalog.appletsWithActions().map { it.id })
+    }
+
+    @Test
+    fun `sms applet sends an SMS to a number, both the number and the text take variables`() {
+        val send = catalog.action("sms.send")
+
+        assertEquals("Отправить SMS", send?.label)
+        assertEquals(listOf("number" to true, "text" to true), send?.params?.map { it.key to it.isTemplate })
+        assertEquals("text", send?.messageParam, "a late SMS says when its event happened")
+        assertEquals("sms", catalog.appletOf("sms.send")?.id)
+        assertEquals(
+            ScenarioDescription("Входящее SMS", emptyList(), listOf(ScenarioDescription.Step("SMS", "Отправить SMS"))),
+            catalog.describe(scenario(Trigger("sms.in"), Action("sms.send", mapOf("number" to "+70000000000", "text" to "{sms.text}")))),
+        )
     }
 
     @Test

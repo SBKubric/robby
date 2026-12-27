@@ -9,12 +9,20 @@ import com.sbkubric.robby.core.applet.ParamSpec
 import com.sbkubric.robby.core.applet.TriggerSpec
 import com.sbkubric.robby.core.applet.Variable
 
-/** Incoming SMS. The Android receiver lives in `:app`. */
+/**
+ * SMS: an incoming one starts a scenario, and a scenario can send one — the fallback when there is no internet or
+ * a connector is broken. The Android receiver and sender live in `:app`; what a sending comes to is [SendSms].
+ */
 object SmsApplet {
     const val ID = "sms"
     const val INCOMING = "sms.in"
+    const val SEND = "sms.send"
     const val SENDER = "sms.sender"
     const val TEXT = "sms.text"
+
+    /** Param keys of [SEND]. */
+    const val P_NUMBER = "number"
+    const val P_TEXT = "text"
 
     val applet = Applet(
         id = ID,
@@ -28,6 +36,18 @@ object SmsApplet {
                     ParamSpec("text", "Текст содержит (пусто — любой)", filter = Filter.Contains(TEXT)),
                 ),
                 variables = listOf(Variable(SENDER, "900"), Variable(TEXT, "Код 1234. Никому не сообщайте его")),
+            ),
+        ),
+        actions = listOf(
+            ActionSpec(
+                id = SEND,
+                label = "Отправить SMS",
+                params = listOf(
+                    ParamSpec(P_NUMBER, "Номер получателя", ParamKind.TEMPLATE),
+                    ParamSpec(P_TEXT, "Текст", ParamKind.TEMPLATE),
+                ),
+                messageParam = P_TEXT,
+                ownQueue = true,
             ),
         ),
     )

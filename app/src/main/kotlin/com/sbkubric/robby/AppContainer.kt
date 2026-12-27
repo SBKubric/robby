@@ -18,6 +18,8 @@ import com.sbkubric.robby.applets.call.AndroidContactNames
 import com.sbkubric.robby.applets.call.CallReadings
 import com.sbkubric.robby.applets.call.CallWatchPrefs
 import com.sbkubric.robby.applets.call.TelephonyCallState
+import com.sbkubric.robby.applets.sms.AndroidSmsSender
+import com.sbkubric.robby.applets.sms.SmsSendPrefs
 import com.sbkubric.robby.applets.system.ScenarioNotifier
 import com.sbkubric.robby.applets.system.ScheduleAlarms
 import com.sbkubric.robby.applets.system.ServerPhoneName
@@ -28,6 +30,9 @@ import com.sbkubric.robby.checks.ServerPhoneChecks
 import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applets.BatteryWatch
 import com.sbkubric.robby.core.applets.CallWatch
+import com.sbkubric.robby.core.applets.SendSms
+import com.sbkubric.robby.core.applets.SmsApplet
+import com.sbkubric.robby.core.applets.SmsSendGuard
 import com.sbkubric.robby.core.applets.SystemApplet
 import com.sbkubric.robby.core.applets.TelegramApplet
 import com.sbkubric.robby.core.engine.ConnectorHealth
@@ -77,6 +82,8 @@ class AppContainer(context: Context, moduleTuning: ModuleTuning) {
 
     val telegramApi = TelegramApi()
     val telegram = TelegramConnector(telegramApi, TelegramSettingsStore(appContext), appContext)
+    /** Its sent intents come back through [com.sbkubric.robby.applets.sms.SmsSentReceiver]. */
+    val smsSender = AndroidSmsSender(appContext)
     val callSettings = CallSettingsStore(appContext)
     val callStatus = MutableStateFlow(CallStatus())
 
@@ -140,6 +147,7 @@ class AppContainer(context: Context, moduleTuning: ModuleTuning) {
         performers = mapOf(
             TelegramApplet.SEND to telegram.sendPerformer,
             SystemApplet.NOTIFY to notifier.performer,
+            SmsApplet.SEND to SendSms(smsSender, SmsSendGuard(SmsSendPrefs(appContext), clock)),
         ),
         connectors = connectorHealth,
         clock = clock,

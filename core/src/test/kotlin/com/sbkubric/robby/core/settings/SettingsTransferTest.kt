@@ -103,6 +103,27 @@ class SettingsTransferTest {
     }
 
     @Test
+    fun `export file written before SMS could be sent imports as before, and a scenario that sends an SMS travels too`() = runBlocking {
+        val oldFile = """{"format":"robby-settings","schemaVersion":1,"serverPhoneName":"Pixel дома","scenarios":[""" +
+            """{"schemaVersion":2,"id":"bank","name":"SMS от банка","enabled":true,"trigger":{"id":"sms.in","params":{"sender":"900"}},""" +
+            """"conditions":[{"id":"system.window","params":{"from":"08:00","to":"23:00"}}],""" +
+            """"actions":[{"id":"telegram.send","params":{"text":"SMS: {sms.text}"}}],"cooldownMinutes":15}]}"""
+        val fallback = Scenario(
+            id = "fallback",
+            name = "Нет интернета",
+            trigger = Trigger("sms.in"),
+            actions = listOf(Action("sms.send", mapOf("number" to "+70000000000", "text" to "{device}: {sms.text}"))),
+        )
+
+        val old = Phone(null).importConfirmed(oldFile)
+        val new = Phone(null).importConfirmed(Phone("Pixel дома", bank, fallback).export())
+
+        assertEquals(ImportSettings.Plan(listOf(bank), "Pixel дома", disabled = emptyList(), connectors = listOf("Telegram")), old)
+        assertEquals(ImportSettings.Plan(listOf(bank, fallback), "Pixel дома", disabled = emptyList(), connectors = listOf("Telegram")), new)
+        assertEquals(oldFile, Phone("Pixel дома", bank).export(), "the format of what was already exported has not changed")
+    }
+
+    @Test
     fun `phone that used its own name gets back its own name`() = runBlocking {
         val new = Phone("Старое имя")
 

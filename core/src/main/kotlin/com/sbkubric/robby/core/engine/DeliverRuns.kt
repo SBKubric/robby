@@ -20,10 +20,13 @@ import java.time.Instant
 /**
  * Delivery: performs the pending runs [HandleEvent] recorded, from their snapshots, and moves each one on.
  *
- * - **Queues.** A run that uses a connector waits in that connector's queue (the first connector among its actions),
- *   local actions and all; a run with only local actions (a notification) waits in the local queue. Each queue goes
- *   strictly in event order: a run waiting to retry holds back the runs behind it («порядок сохраняется»), while the
- *   queues go side by side, so no network wait holds back a local run.
+ * - **Queues.** A run waits in the queue of the first of its actions that has one, local actions and all: a connector's
+ *   queue, or the applet's own (an SMS, which waits for the mobile network) — so «Telegram → SMS» waits in Telegram's
+ *   queue. A run with only local actions (a notification) waits in the local queue. Each queue goes strictly in event
+ *   order: a run waiting to retry holds back the runs behind it («порядок сохраняется»), while the queues of a pass go
+ *   side by side, so a run waiting to retry holds back no run that was in another queue when the pass began. A pass
+ *   ends when its slowest queue does, and a run recorded meanwhile, a local one too, waits for the next pass: an
+ *   action still waiting for its answer (a network request, an SMS) delays it that long.
  * - **Actions** of a run go in order; one already done is not performed again when the run is retried.
  * - **Temporary failure** ([ActionResult.Retry]): the run waits, 30 s after the first failure, doubling up to 15 min,
  *   never less than the service asked for (`retry_after`, which a returning network does not cut short either);
@@ -145,8 +148,12 @@ class DeliverRuns(
     /** The connector (an applet id, e.g. `telegram`) the action needs; `null` for a local action. */
     private fun connectorOf(actionId: String): String? = catalog.appletOf(actionId)?.takeIf { it.isConnector }?.id
 
-    /** The queue a run waits in: its first connector, or `null` — the local queue. */
-    private fun queueOf(run: Run): String? = run.actions.firstNotNullOfOrNull { connectorOf(it.id) }
+    /** The queue a run waits in: its first connector or applet with a queue of its own, or `null` — the local queue. */
+    private fun queueOf(run: Run): String? = run.actions.firstNotNullOfOrNull { connectorOf(it.id) ?: ownQueueOf(it.id) }
+
+    /** The applet (e.g. `sms`) in whose own queue the action waits; `null` for a connector's or a local action. */
+    private fun ownQueueOf(actionId: String): String? =
+        catalog.action(actionId)?.takeIf { it.ownQueue }?.let { catalog.appletOf(actionId)?.id }
 
     /** Waits before the next attempt, longer each time, or gives up 24 h after the event. */
     private fun Run.retry(result: ActionResult.Retry): Run {

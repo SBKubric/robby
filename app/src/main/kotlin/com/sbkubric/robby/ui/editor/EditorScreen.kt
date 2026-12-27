@@ -91,7 +91,7 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
     var picker by rememberSaveable { mutableStateOf<PickerKind?>(null) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
 
-    // Permissions the trigger needs, re-checked after the system dialog and on return from the app's settings.
+    // Permissions the trigger, conditions and actions need, re-checked after the system dialog and on return from the app's settings.
     var permissionCheck by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) {
         permissionCheck++
@@ -210,6 +210,10 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
                             ParamField(param, value, variables) { vm.setActionParam(index, param.key, it) }
                         }
                     }
+                    val missing = remember(action.id, permissionCheck) { AppletPermissions.missing(context, action.id) }
+                    if (missing.isNotEmpty()) {
+                        PermissionHint(onRequest = { requestPermissions.launch(missing.toTypedArray()) }, onOpenSettings = openAppSettings)
+                    }
                 }
             }
             val liveTrigger = catalog.liveTriggerId(draft.actions)
@@ -275,6 +279,7 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
             onAction = { spec ->
                 vm.addAction(spec)
                 picker = null
+                requestMissing(spec.id)
             },
             onDismiss = { picker = null },
         )

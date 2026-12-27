@@ -83,6 +83,19 @@ class ScenarioValidatorTest {
     }
 
     @Test
+    fun `sending an SMS takes the trigger's variables in the number and in the text, and needs both`() {
+        fun sms(number: String, text: String) = validator.validate(
+            draft().copy(actions = listOf(Action("sms.send", mapOf("number" to number, "text" to text)))),
+        )
+
+        assertEquals(emptyList(), sms("{sms.sender}", "{device}: получено «{sms.text}»"))
+        assertEquals(emptyList(), sms("+70000000000", "Нет интернета на {device}"))
+        assertEquals(listOf(ScenarioProblem.EmptyText), sms(" ", "Текст"))
+        assertEquals(listOf(ScenarioProblem.EmptyText), sms("+70000000000", ""))
+        assertEquals(listOf(ScenarioProblem.UnavailableVariables(setOf("call.number"))), sms("{call.number}", "Текст"))
+    }
+
+    @Test
     fun `battery triggers offer the level and the temperature, thresholds must be whole numbers in range`() {
         fun battery(trigger: String, vararg params: Pair<String, String>) = validator.validate(
             draft(trigger = Trigger(trigger, params.toMap()), text = "{battery.level} % {battery.temperature} °C"),

@@ -104,6 +104,19 @@ class TestScenarioTest {
     }
 
     @Test
+    fun `test of a draft that sends an SMS is performed like any other run, with the sample values`() = runBlocking {
+        val smsSent = mutableListOf<Pair<String?, String?>>()
+        val performers = mapOf("sms.send" to ActionPerformer { params, _ -> smsSent += params["number"] to params["text"]; ActionResult.Done() })
+        val reply = draft.copy(actions = listOf(Action("sms.send", mapOf("number" to "{sms.sender}", "text" to "Получено: {sms.text}"))))
+
+        val run = assertIs<TestScenario.Result.Recorded>(test(reply)).run
+        DeliverRuns(log, repository, catalog, performers, FakeConnectorHealth(), clock).invoke()
+
+        assertEquals(listOf<Pair<String?, String?>>("900" to "Получено: Код 1234. Никому не сообщайте его"), smsSent)
+        assertEquals(RunStatus.DONE to true, log.get(run.id).let { it.status to it.test })
+    }
+
+    @Test
     fun `invalid draft is not tested`() = runBlocking {
         val result = test(draft.copy(actions = listOf(Action("telegram.send", mapOf("text" to "{call.number}")))))
 

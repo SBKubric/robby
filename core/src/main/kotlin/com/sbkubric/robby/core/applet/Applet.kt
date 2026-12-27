@@ -106,6 +106,13 @@ data class ActionSpec(
     val messageParam: String? = null,
     /** If set, only this trigger may start the action, alone, on the original event. Never queued or tested. */
     val liveTriggerId: String? = null,
+    /**
+     * The action waits for something that is not a connector and can be away for hours (the mobile network), so its
+     * applet has a delivery queue of its own, as a connector has. A run waits in the queue of the first of its actions
+     * that has a connector or a queue of its own (`DeliverRuns.queueOf`): «SMS → Telegram» waits in the SMS queue,
+     * «Telegram → SMS» in Telegram's.
+     */
+    val ownQueue: Boolean = false,
 )
 
 /** A parameter of a trigger, condition or action; its value is stored as text. */

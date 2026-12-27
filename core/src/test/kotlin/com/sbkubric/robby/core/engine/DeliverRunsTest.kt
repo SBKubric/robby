@@ -343,6 +343,41 @@ class DeliverRunsTest {
     }
 
     @Test
+    fun `SMS runs wait for the mobile network in a queue of their own, in order, holding back neither local nor Telegram runs`() = runBlocking {
+        val smsTried = mutableListOf<String>()
+        var mobileNetwork = false
+        performers["sms.send"] = ActionPerformer { params, _ ->
+            smsTried += params.getValue("text")
+            if (mobileNetwork) ActionResult.Done("SMS отправлено") else ActionResult.Retry("Нет мобильной сети")
+        }
+        given(
+            scenario("sms", Action("sms.send", mapOf("number" to "+70000000000", "text" to "{sms.text}"))),
+            scenario("local", notify()),
+            scenario("tg", telegram()),
+        )
+
+        val first = sms("1")
+        passSeconds(1)
+        val second = sms("2")
+        deliver()
+
+        assertEquals(listOf("1"), smsTried, "the second SMS is not tried while the first waits")
+        assertEquals(listOf("SMS: 1", "SMS: 2"), notified)
+        assertEquals(listOf("SMS: 1", "SMS: 2"), telegramSent)
+        assertEquals(
+            listOf("sms" to RunStatus.PENDING, "local" to RunStatus.DONE, "tg" to RunStatus.DONE),
+            first.map { it.scenarioId to it.now().status },
+        )
+
+        mobileNetwork = true
+        passSeconds(30)
+        deliver()
+
+        assertEquals(listOf("1", "1", "2"), smsTried)
+        assertEquals(listOf(RunStatus.DONE, RunStatus.DONE), (first + second).filter { it.scenarioId == "sms" }.map { it.now().status })
+    }
+
+    @Test
     fun `local runs are not held behind a Telegram request that is still going on`() = runBlocking {
         val reply = CompletableDeferred<ActionResult>()
         answer = { reply.await() }

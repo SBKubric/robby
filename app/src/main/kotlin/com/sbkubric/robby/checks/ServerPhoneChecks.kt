@@ -53,10 +53,7 @@ class ServerPhoneChecks(context: Context) {
 
     /** Every check, in the order the user goes through them, for the scenarios that are switched on. */
     fun evaluate(scenarios: List<Scenario>): List<Result> {
-        val needed = scenarios.filter { it.enabled }
-            .flatMap { listOf(it.trigger.id) + it.conditions.map { condition -> condition.id } }
-            .flatMap { AppletPermissions.forElement(it) }
-            .distinct()
+        val needed = AppletPermissions.neededBy(scenarios)
         val missing = needed.filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         return listOf(
             Result(Check.PERMISSIONS, missing.isEmpty(), Fix.Request(missing), missing),
@@ -111,7 +108,7 @@ class ServerPhoneChecks(context: Context) {
      */
     private fun restrictedSettingsInTheWay(missing: List<String>): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return false
-        if (Manifest.permission.RECEIVE_SMS !in missing) return false
+        if (Manifest.permission.RECEIVE_SMS !in missing && Manifest.permission.SEND_SMS !in missing) return false
         val source = runCatching { context.packageManager.getInstallSourceInfo(packageName).packageSource }.getOrNull()
         return source == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE || source == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE
     }

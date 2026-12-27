@@ -108,7 +108,7 @@ internal fun LabScreen(stand: LabStand) {
                 Checkbox(holdActive, onCheckedChange = null, enabled = !ui.running)
                 Text(stringResource(R.string.lab_hold_acl))
             }
-            val ready = !ui.running && held != false && device?.let { it.permitted && it.selected } == true
+            val ready = !ui.running && !ui.firmware.running && held != false && device?.let { it.permitted && it.selected } == true
             fun start(series: LabSeries) {
                 saveMessage = null
                 stand.start(series, holdActive)
@@ -127,6 +127,9 @@ internal fun LabScreen(stand: LabStand) {
             progress?.report?.takeIf { it.runs.isNotEmpty() }?.let { SeriesVerdict(it) }
 
             HorizontalDivider()
+            FirmwareCheck(ui.firmware, ready, stand::checkFirmware, stand::stop)
+
+            HorizontalDivider()
             BridgeSound(stand.tuning)
 
             ui.saved?.let { saved ->
@@ -139,6 +142,38 @@ internal fun LabScreen(stand: LabStand) {
                 }) { Text(stringResource(R.string.lab_save)) }
             }
             saveMessage?.let { Text(stringResource(it)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FirmwareCheck(ui: LabFirmwareUi, ready: Boolean, onStart: (List<LabFault>) -> Unit, onStop: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.lab_firmware_title), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.lab_firmware_hint), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { onStart(LabFault.entries - LabFault.LOST) }, enabled = ready) { Text(stringResource(R.string.lab_firmware_faults)) }
+            OutlinedButton(onClick = { onStart(listOf(LabFault.LOST)) }, enabled = ready) { Text(stringResource(R.string.lab_firmware_lost)) }
+            OutlinedButton(onClick = onStop, enabled = ui.running) { Text(stringResource(R.string.lab_stop)) }
+        }
+        if (ui.running) Text(stringResource(R.string.lab_firmware_running))
+        ui.problem?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+        for (result in ui.results) {
+            Text(stringResource(result.fault.label), style = MaterialTheme.typography.labelLarge)
+            val verdict = when (result.passed) {
+                true -> R.string.lab_firmware_passed
+                false -> R.string.lab_firmware_failed
+                null -> R.string.lab_firmware_skipped
+            }
+            Text(
+                stringResource(verdict, result.seen), style = MaterialTheme.typography.bodySmall,
+                color = if (result.passed == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            result.rtt.sorted().takeIf { it.isNotEmpty() }?.let { times ->
+                fun share(percent: Int) = times[(times.size - 1) * percent / 100]
+                Text(stringResource(R.string.lab_firmware_rtt, share(50), share(95), times.last()), style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

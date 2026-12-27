@@ -47,7 +47,8 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
     var callError by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     if (settingUpCalls) {
-        CallSettingsScreen(container.callSettings, callStatus) { settingUpCalls = false }
+        val firmware by container.firmware.view.collectAsState()
+        CallSettingsScreen(container.callSettings, callStatus, firmware.running) { settingUpCalls = false }
         return
     }
     val state by container.telegram.state.collectAsState(initial = ConnectorState.NOT_CONFIGURED)

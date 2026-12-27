@@ -6,6 +6,8 @@
 
 static const char challenge[]="{\"v\":1,\"type\":\"challenge\",\"nonce\":\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\",\"proof\":\"T6H6DUBsDGzUD4VY/GCBaddswjv0ziHeybI8MzKH1co=\"}\n";
 static const char start[]="{\"v\":1,\"type\":\"audio_start\",\"sid\":\"0102030405060708\",\"seq\":\"00000000\",\"data\":\"YPOErNQEmM8RjxNwFUUPwWxQ\"}\n";
+static const char ota_query[]="{\"v\":1,\"type\":\"fw_query\",\"sid\":\"0000000000000000\",\"seq\":\"00000000\",\"data\":\"gd9CpGEUJ3NVIx70y6zfuQ==\"}\n";
+static const char ota_begin[]="{\"v\":1,\"type\":\"fw_begin\",\"sid\":\"0000000000000000\",\"seq\":\"00000001\",\"data\":\"O3seEfk/47HQX5T5C5RuGEUzyevR+hqLQERP9yH+8YHRBdUyIXD5u9BUr9w8UbEsu9fDRZGm4KgYUueq9Diuna+B\"}\n";
 static struct {
     enum channel_close why;
     bool active_write, refuse, control;
@@ -39,7 +41,10 @@ static bool online(void *ctx) { (void)ctx; ++fake.ready; return true; }
 static void command(void *ctx,const wire_frame_t *cmd,uint64_t now)
 {
     (void)ctx; (void)now;
-    assert(cmd->type==W_AUDIO_START && cmd->len==2); ++fake.commands;
+    assert((cmd->type==W_AUDIO_START && cmd->len==2) ||
+           (cmd->type==W_FW_QUERY && !cmd->sid && !cmd->len) ||
+           (cmd->type==W_FW_BEGIN && !cmd->sid && cmd->len==50));
+    ++fake.commands;
 }
 static bool line(void *ctx,channel_line_t *out)
 {
@@ -93,7 +98,7 @@ static void start_handshake(void)
     for (unsigned i=0;i<sizeof b;++i) channel_feed(&c,b+i,1,1);
     assert(c.state==CH_HANDSHAKE);
 #ifdef CONFIG_ROBBY_TRACE
-    assert(setup_window==(setup[5] ? setup[5] : 6));
+    assert(setup_window==((setup[5]&0x7f) ? (setup[5]&0x7f) : 6));
 #endif
     channel_step(&c,2,true);
     assert(fake.writes==1 && fake.bytes[1]==CH_LINE && strstr((char *)fake.bytes+4,"hello"));
@@ -204,6 +209,30 @@ static void records(void)
     complete(111);
     channel_step(&c,210,true); assert(fake.writes==3);
 }
+static void ota_records(void)
+{
+    uint8_t packet[512];
+    size_t q = rec_put(packet,sizeof packet,CH_LINE,(const uint8_t *)ota_query,strlen(ota_query));
+    size_t b = rec_put(packet+q,sizeof packet-q,CH_LINE,(const uint8_t *)ota_begin,strlen(ota_begin));
+    assert(q && b);
+    ready();
+    channel_feed(&c,packet,q,10);
+    assert(!fake.commands);
+    expect_closed(CH_PROTOCOL);
+    for (size_t split=0; split<=q+b; ++split) {
+        ready_flags(0x89);
+        assert(c.ota && c.window==9);
+        channel_feed(&c,packet,split,10);
+        channel_feed(&c,packet+split,q+b-split,11);
+        assert(!fake.why && fake.commands==2 && c.wire.tcp_rx==2);
+    }
+    ready_flags(0x80);
+    packet[4+(strstr(ota_query,"gd9Cp")-ota_query)] ^= 1;
+    channel_feed(&c,packet,q,10);
+    assert(!fake.commands);
+    expect_closed(CH_PROTOCOL);
+}
+
 static void window(unsigned flags,unsigned frames)
 {
     unsigned limit=flags ? flags : 6, records=limit/frames;
@@ -280,7 +309,7 @@ int main(void)
         for (unsigned w=6;w<=12;++w) window(w,frames);
         window(0,frames); // Previous W=12 must not leak into legacy SETUP.
     }
-    deadlines(); records(); exhausted_nonce();
+    deadlines(); records(); ota_records(); exhausted_nonce();
 #ifdef CONFIG_ROBBY_TRACE
     cumulative_rtt();
 #endif

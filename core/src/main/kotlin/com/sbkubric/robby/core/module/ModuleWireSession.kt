@@ -20,16 +20,31 @@ enum class ModuleControlType(internal val code: Byte, internal val wireName: Str
     AUDIO_START(7, "audio_start", true),
     AUDIO_STOP(8, "audio_stop", true),
     PING(9, "ping", null),
-    CHECK(10, "check", true);
+    CHECK(10, "check", true),
+    // Only on a channel whose SETUP has offered firmware updates: see [ModuleWireSession.firmware].
+    FW_QUERY(11, "fw_query", true),
+    FW_INFO(12, "fw_info", false),
+    FW_BEGIN(13, "fw_begin", true),
+    FW_DATA(14, "fw_data", true),
+    FW_END(15, "fw_end", true),
+    FW_STATUS(16, "fw_status", false);
 
     internal fun allowedFrom(server: Boolean): Boolean = serverSends == null || serverSends == server
+
+    internal val firmware: Boolean get() = this >= FW_QUERY
 
     internal fun validPayload(sessionId: Long, payload: ByteArray): Boolean = when (this) {
         ANSWER, HANGUP -> sessionId > 0
         AUDIO_STOP -> sessionId > 0 && payload.isEmpty()
         CHECK -> sessionId > 0 && payload.size == 4
         AUDIO_START -> sessionId > 0 && payload.size == 2 && (payload[0] != 0.toByte() || payload[1] != 0.toByte())
-        PING -> sessionId == 0L && payload.isEmpty()
+        PING, FW_QUERY -> sessionId == 0L && payload.isEmpty()
+        // The lengths only. What the fields say to each other is checked by FirmwareWire and the update itself.
+        FW_INFO -> sessionId == 0L && payload.size in 39..69
+        FW_BEGIN -> sessionId == 0L && payload.size in 42..72
+        FW_DATA -> sessionId == 0L && payload.size in 9..8 + FirmwareWire.BLOCK_BYTES
+        FW_END -> sessionId == 0L && payload.size == 4
+        FW_STATUS -> sessionId == 0L && payload.size == 10
         else -> true
     }
 }
@@ -82,11 +97,14 @@ class ModuleWireSession internal constructor(private val keys: WireKeys, private
     private val audioReceive = WireSequence()
     private var closed = false
 
+    /** Whether this channel knows the `fw_*` records. Set it before the first of them; otherwise they are unknown types. */
+    @Volatile var firmware = false
+
     /** Returns one complete line, including LF. Session ID 0 is reserved for link-level use. */
     @Synchronized
     fun encodeControl(type: ModuleControlType, sessionId: Long, payload: ByteArray): ByteArray {
         requireOpen()
-        require(type.allowedFrom(server) && sessionId >= 0 && payload.size <= MAX_CONTROL_PAYLOAD_BYTES)
+        require(knows(type) && type.allowedFrom(server) && sessionId >= 0 && payload.size <= MAX_CONTROL_PAYLOAD_BYTES)
         require(type.validPayload(sessionId, payload))
         val sequence = reserve(controlSend)
         val data = cryptoOrClose {
@@ -132,7 +150,7 @@ class ModuleWireSession internal constructor(private val keys: WireKeys, private
         requireOpen()
         WireText.requireVersion(line)
         val (_, name, sidHex, seqHex, data) = (CONTROL.matchEntire(line) ?: WireText.badFormat()).groupValues
-        val type = ModuleControlType.entries.firstOrNull { it.wireName == name && it.allowedFrom(!server) }
+        val type = ModuleControlType.entries.firstOrNull { it.wireName == name && knows(it) && it.allowedFrom(!server) }
             ?: WireText.badFormat()
         val sessionId = sidHex.toLongOrNull(16) ?: WireText.badFormat()
         val sequence = seqHex.toLong(16)
@@ -198,6 +216,8 @@ class ModuleWireSession internal constructor(private val keys: WireKeys, private
         closed = true
         keys.clear()
     }
+
+    private fun knows(type: ModuleControlType) = firmware || !type.firmware
 
     private fun requireOpen() {
         if (closed) throw ModuleWireException(Reason.CLOSED)

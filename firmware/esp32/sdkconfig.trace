@@ -2,4 +2,4 @@
 # from sdkconfig.defaults so IDF logs and the bootloader console stay off.
 CONFIG_ROBBY_TRACE=y
 CONFIG_ROBBY_TRACE_UART_BAUDRATE=115200
-# Keep the production Wi-Fi power mode so the trace describes production behaviour.
+# Keep production controller settings and OTA/rollback defaults unchanged.

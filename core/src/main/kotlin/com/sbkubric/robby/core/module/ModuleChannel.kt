@@ -21,10 +21,11 @@ object ModuleChannel {
     /** The module's queue of Bluetooth events has no room for more. */
     val WINDOWS = FIRST_WINDOW..12
 
-    fun setup(key: ByteArray, window: Int): ModuleRecord {
+    /** [firmware]: offers the `fw_*` records for this channel. A module that does not know them closes it before `hello`. */
+    fun setup(key: ByteArray, window: Int, firmware: Boolean = false): ModuleRecord {
         require(key.size == ModuleHandshake.MODULE_KEY_BYTES) { "Expected a 32-byte module key" }
         require(window in WINDOWS) { "Expected a window of $WINDOWS frames" }
-        val flags = if (window == FIRST_WINDOW) 0 else window
+        val flags = (if (window == FIRST_WINDOW) 0 else window) or (if (firmware) FIRMWARE_FLAG else 0)
         // Magic, version and flags.
         return ModuleRecord(SETUP, "RBY2".toByteArray(Charsets.US_ASCII) + byteArrayOf(2, flags.toByte()) + key)
     }
@@ -42,5 +43,6 @@ object ModuleChannel {
 
     fun audioAck(record: ModuleRecord): Long = ByteBuffer.wrap(record.body).int.toLong() and 0xffff_ffffL
 
+    private const val FIRMWARE_FLAG = 0x80
     private const val LF: Byte = 10
 }

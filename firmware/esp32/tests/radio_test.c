@@ -860,6 +860,8 @@ static void transport_audio_start(void)
     puts("SPP/radio: authenticated AUDIO_START, serialized ACK, both real SCO PCM directions");
 }
 
+#include "radio_ota_cases.h"
+
 int main(int argc, char **argv)
 {
 #ifdef CONFIG_ROBBY_TRACE
@@ -889,6 +891,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "spp-window12")) window12_ring_budget();
     if (argc == 1 || !strcmp(argv[1], "ack-arrival")) ack_from_btc_time();
     if (argc == 1 || !strcmp(argv[1], "audio-start")) transport_audio_start();
+    if (argc == 1 || !strcmp(argv[1], "ota")) ota_radio_cases();
     if (argc == 1 || !strcmp(argv[1], "ata")) {
         answer_indicator_gap();
         answer_does_not_adopt_an_ambiguous_call();

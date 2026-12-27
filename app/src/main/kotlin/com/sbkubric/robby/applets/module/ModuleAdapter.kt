@@ -32,9 +32,13 @@ import kotlin.concurrent.thread
 
 /** Keeps one channel to the configured HFP device: Bluetooth SPP, opened by the phone while the headset is connected. */
 @SuppressLint("MissingPermission") // Runtime checks on the supervisor and before connecting/answering.
-class ModuleAdapter(
+class ModuleAdapter internal constructor(
     context: Context, private val address: String, private val listener: Listener, private val tuning: ModuleTuning,
+    /** Null: the channels offer no updates. */
+    private val firmware: ModuleFirmware?,
 ) : AutoCloseable {
+    constructor(context: Context, address: String, listener: Listener, tuning: ModuleTuning) : this(context, address, listener, tuning, null)
+
     /** Callbacks run on the link worker. Post events to the bridge owner; do not block this worker. */
     interface Listener {
         /** False is repeated after every failed attempt: [problem] may have changed. [channel]: see [readyChannel]. */
@@ -48,6 +52,8 @@ class ModuleAdapter(
         fun onPcm(callId: Long, slot: Long, pcm: ByteArray)
         fun pollPcm(callId: Long): ByteArray?
         fun mayAnswer(callId: Long): Boolean
+        /** Whether an update may still begin on this owner's channel. It must not wait: a lock is held. */
+        fun mayUpdate(): Boolean
         /** Counters of this call's audio, or null once it is over. */
         fun audioCounters(callId: Long): BridgeAudioCounters?
     }
@@ -82,6 +88,7 @@ class ModuleAdapter(
 
     fun start() {
         if (!ADDRESS.matches(address) || closed.get() || !started.compareAndSet(false, true)) return
+        firmware?.updates?.chosen(address)
         try {
             supervisor.scheduleWithFixedDelay(::tick, 0, 250, TimeUnit.MILLISECONDS)
         } catch (_: RejectedExecutionException) {
@@ -145,6 +152,8 @@ class ModuleAdapter(
             val adapter = bluetooth ?: return
             val selected = if (adapter.isEnabled && profileUsable) adapter.getRemoteDevice(address) else null
             val device = selected?.takeIf(::hasHfp)
+            // Without the profile's proxy nothing is known about the headset, so nothing has changed either.
+            if (device == null && (!adapter.isEnabled || profileUsable)) firmware?.updates?.headsetLost(address)
             val now = SystemClock.elapsedRealtime()
             val current = attempt
             if (current != null) {
@@ -218,6 +227,11 @@ class ModuleAdapter(
     private val bluetoothChanged = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         override fun onReceive(context: Context, intent: Intent) {
+            // It may connect again before the next tick could notice.
+            if (intent.action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED &&
+                intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) != BluetoothProfile.STATE_CONNECTED &&
+                intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)?.address == address
+            ) firmware?.updates?.headsetLost(address)
             val current = attempt ?: return
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON) current.life.stop()
@@ -236,11 +250,20 @@ class ModuleAdapter(
     }
 
     private inner class Attempt(val channel: Long, val device: BluetoothDevice, val connectDeadline: Long) {
-        val life = ChannelLife()
+        val life = ChannelLife {
+            // Whatever has become of the attempt's threads, an update does not keep the line without a channel.
+            lastLink?.transportClosed() ?: updates?.closed(SystemClock.elapsedRealtime())
+        }
         private val idleAtStart = phoneIdle()
         private val window = health.window(tuning.window)
+        private val updates = firmware?.let {
+            it.updates.open(address, extended = it.updates.offers(address, it.calm), SystemClock.elapsedRealtime()) {
+                lastLink?.updateExpired()
+            }
+        }
         @Volatile var link: ModuleLink? = null
             private set
+        @Volatile private var lastLink: ModuleLink? = null // Stays when [link] is let go.
         @Volatile var connected = false
             private set
         private var explained = false // Link worker only.
@@ -314,7 +337,11 @@ class ModuleAdapter(
                     window = window,
                     toGsm = tuning::toGsm,
                     prepareThread = { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } },
+                    firmware = updates,
+                    phoneCalm = { firmware?.calm?.invoke() == true },
+                    mayUpdate = { trusted() && listener.mayUpdate() },
                 )
+                lastLink = opened
                 link = opened
                 opened.serve()
             } catch (_: IOException) {
@@ -332,7 +359,14 @@ class ModuleAdapter(
 
         private fun explain(reason: ModuleClosure, greeted: Boolean) {
             explained = true
-            life.report { health.closed(reason, greeted, SystemClock.elapsedRealtime(), idleAtStart && phoneIdle(), window) }
+            val headsetKept = !life.stopped && runCatching { hasHfp(device) }.getOrDefault(false)
+            life.report {
+                val offerRefused = health.closed(
+                    reason, greeted, SystemClock.elapsedRealtime(), idleAtStart && phoneIdle(), window,
+                    extended = updates?.extended == true, headsetKept,
+                )
+                if (offerRefused) firmware?.updates?.refused(address)
+            }
         }
 
         /** The link renews it with every ping, so a lost release cannot drain the battery. */

@@ -22,6 +22,7 @@ enum class ModuleClosure(val text: String) {
     BAD_TAG("данные модуля не прошли проверку подлинности"),
     QUEUE_FULL("очередь обмена с модулем переполнена"),
     REVOKED("команда модулю отменена перед отправкой"),
+    UPDATE("обмен прошивкой с модулем прерван"),
     FAULT("внутренняя ошибка моста");
 
     /** For a line of its own. */
@@ -66,17 +67,25 @@ internal class ModuleHealth {
      * [greeted]: the module has said a valid `hello` in this channel, so it knows the protocol. [phoneIdle]: there was no
      * call on the phone. During a call of its own a module of any version may turn the channel away. [window]: of this
      * channel; the firmware that knows only the first one closes the channel as soon as it reads another in SETUP.
+     *
+     * [extended]: SETUP has offered firmware updates. True: the module, still connected as a headset, does not know the
+     * offer. That is expected of the old firmware, so it is no problem, counts for nothing and says nothing about the window.
      */
     @Synchronized
-    fun closed(reason: ModuleClosure, greeted: Boolean, now: Long, phoneIdle: Boolean = true, window: Int = ModuleChannel.FIRST_WINDOW) {
+    fun closed(
+        reason: ModuleClosure, greeted: Boolean, now: Long, phoneIdle: Boolean = true, window: Int = ModuleChannel.FIRST_WINDOW,
+        extended: Boolean = false, headsetKept: Boolean = true,
+    ): Boolean {
         openAfter = now + RETRY_AFTER_MS
-        if (reason == ModuleClosure.CLOSED && !greeted && phoneIdle && window != ModuleChannel.FIRST_WINDOW) windowRefused = true
+        if (extended && headsetKept && !greeted && reason == ModuleClosure.CLOSED) return true
+        if (reason == ModuleClosure.CLOSED && !greeted && phoneIdle && !extended && window != ModuleChannel.FIRST_WINDOW) windowRefused = true
         when {
             greeted -> refusals = 0
             // Otherwise there was no channel, or the phone gave it up for a reason of its own.
             phoneIdle && reason != ModuleClosure.NOT_OPENED && reason != ModuleClosure.HEADSET_LOST -> refusals++
         }
         problem = if (refusals >= REFUSALS_OF_OLD_FIRMWARE) ModuleClosure.OUTDATED else reason
+        return false
     }
 
     @Synchronized

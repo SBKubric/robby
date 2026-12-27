@@ -5,6 +5,7 @@ import com.sbkubric.robby.core.bridge.SipAccount
 import com.sbkubric.robby.core.bridge.SipDirectory
 import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.log.RunStatus
+import com.sbkubric.robby.core.module.update.FirmwareUpdate
 import java.time.Instant
 
 /** Device-local settings; never put this object into logs, backups or a saved UI state. */
@@ -50,6 +51,10 @@ data class CallStatus(
     val batteryRestricted: Boolean = false,
     /** For the owner: what has taken the module away from the bridge for a while. */
     val paused: String? = null,
+    /** The module is getting other firmware, its restart included; calls are not bridged meanwhile. */
+    val updating: Boolean = false,
+    /** What the connected module's firmware is too old for. */
+    val unavailable: List<FirmwareUpdate.Unavailable> = emptyList(),
 )
 
 /** The entry of the activity log for a bridge that has started although Android may put it to sleep. */

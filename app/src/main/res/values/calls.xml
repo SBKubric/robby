@@ -10,6 +10,7 @@
     <string name="calls_sip_waiting">SIP: не готов</string>
     <string name="calls_module_ready">Внешний модуль: готов</string>
     <string name="calls_module_waiting">Внешний модуль: не готов</string>
+    <string name="calls_module_updating">Обновляется прошивка внешнего модуля. Мост пока не принимает звонки.</string>
     <string name="calls_connection_problem">Не удалось подготовить мост. Проверьте подключение и настройки.</string>
     <string name="calls_battery_restricted">Мост работает, но Android может усыпить Robby во время звонка. Разрешите работу без ограничений батареи.</string>
     <string name="calls_migration_pending">Перенос настроек не завершён: на телефоне остался файл прежней версии с паролем домашней сети. Сохраните настройки звонков ещё раз или перезапустите Robby.</string>

@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 : "${IDF_PATH:?Set IDF_PATH to ESP-IDF 5.5.6}"
 mbed="$IDF_PATH/components/mbedtls/mbedtls"
+python3 tests/firmware_artifacts_test.py
 cmake -S "$mbed" -B build-host/mbedtls -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF
 cmake --build build-host/mbedtls --target mbedcrypto -j 3
 for test in wire policy setup pcm ulaw; do
@@ -21,6 +22,12 @@ done
     tests/channel_test.c main/channel.c main/wire.c main/rec.c main/setup.c main/ulaw.c \
     build-host/mbedtls/library/libmbedcrypto.a -o build-host/channel_trace_test
 build-host/channel_trace_test
+for test in firmware_update firmware_boot; do
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main -I "$mbed/include" \
+        "tests/${test}_test.c" main/firmware_update.c main/wire.c build-host/mbedtls/library/libmbedcrypto.a \
+        -o "build-host/${test}_test"
+    "build-host/${test}_test"
+done
 sh tests/run-radio.sh
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main \

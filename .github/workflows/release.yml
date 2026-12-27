@@ -6,31 +6,72 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # ESP-IDF v5.5.6, linux/amd64. A different toolchain changes the image and makes every module update itself.
+  IDF_IMAGE: espressif/idf:v5.5.6@sha256:851f136a2c09cf17c13e952b9975606d7d1050be1480b1fd82c7ea4bce78cfb3
+  IDF_COMMIT: 880a203ae603d08a94d06aa01e0d6761958e5e9e
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 21
 
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
 
       - name: Version from tag
         id: version
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.([0-9]{1,2})\.([0-9]{1,2})$ ]]; then
-            echo "::error::Tag must look like vX.Y.Z (Y and Z below 100), got $GITHUB_REF_NAME"
+          python3 tools/release-module/release_module.py version "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          head=$(git rev-parse HEAD)
+          if [ "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" != "$head" ] \
+            || [ "$(git rev-parse "$GITHUB_SHA^{commit}")" != "$head" ]; then
+            echo "::error::The checkout is not the commit of tag $GITHUB_REF_NAME"
             exit 1
           fi
-          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
-          echo "name=$major.$minor.$patch" >> "$GITHUB_OUTPUT"
-          echo "code=$(( major * 10000 + minor * 100 + patch ))" >> "$GITHUB_OUTPUT"
+          echo "commit=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Test the release helper and check the compatibility table
+        run: |
+          python3 tools/release-module/test_release_module.py
+          python3 tools/release-module/release_module.py table
+
+      - name: Build the module firmware twice
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          mkdir "$RUNNER_TEMP/firmware"
+          docker run --rm --env IDF_COMMIT \
+            --volume "$GITHUB_WORKSPACE:/checkout:ro" --volume "$RUNNER_TEMP/firmware:/out" \
+            "$IDF_IMAGE" bash /checkout/tools/release-module/build-firmware.sh "$VERSION" /checkout /out
+
+      - name: Check the firmware and prepare it for the APK
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          python3 tools/release-module/release_module.py compare \
+            "$RUNNER_TEMP/firmware/first" "$RUNNER_TEMP/firmware/second"
+          python3 tools/release-module/release_module.py stage --build "$RUNNER_TEMP/firmware/first" \
+            --version "$VERSION" --staging "$RUNNER_TEMP/module"
+
+      - name: Test and build debug APK
+        run: |
+          ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug \
+            -Probby.moduleFirmwareDir="$RUNNER_TEMP/module"
+          # Debug must stay without the firmware even when it is given.
+          python3 tools/release-module/release_module.py check-apk app/build/outputs/apk/debug/app-debug.apk
 
       - name: Decode keystore
         env:
@@ -40,22 +81,32 @@ jobs:
             echo "::error::Secret ROBBY_KEYSTORE_BASE64 is not set (see docs/release.md)"
             exit 1
           fi
+          umask 077
           echo "$ROBBY_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
 
-      - name: Test :core and build signed release APK
+      - name: Build signed release APK
         env:
           ROBBY_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
           ROBBY_KEYSTORE_PASSWORD: ${{ secrets.ROBBY_KEYSTORE_PASSWORD }}
           ROBBY_KEY_ALIAS: ${{ secrets.ROBBY_KEY_ALIAS }}
           ROBBY_KEY_PASSWORD: ${{ secrets.ROBBY_KEY_PASSWORD }}
-        run: >
-          ./gradlew :core:test :app:testDebugUnitTest :app:assembleRelease
-          -Probby.versionName=${{ steps.version.outputs.name }}
-          -Probby.versionCode=${{ steps.version.outputs.code }}
+          VERSION: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -Probby.moduleFirmwareDir="$RUNNER_TEMP/module" \
+            -Probby.versionName="$VERSION" \
+            -Probby.versionCode="$VERSION_CODE"
 
-      - name: Publish GitHub Release
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Check the signed APK and collect release files
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_CERT_SHA256: ${{ vars.ROBBY_CERT_SHA256 }}
+          VERSION: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
           # Without all four signing secrets Gradle writes app-release-unsigned.apk instead.
           apk=app/build/outputs/apk/release/app-release.apk
@@ -63,13 +114,38 @@ jobs:
             echo "::error::Signed APK not found; check the four ROBBY_* secrets"
             exit 1
           fi
-          asset="robby-$GITHUB_REF_NAME.apk"
-          cp "$apk" "$asset"
-          gh release create "$GITHUB_REF_NAME" "$asset" \
-            --title "Robby $GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag
+          bash tools/release-module/verify-apk.sh "$apk" com.sbkubric.robby "$VERSION" "$VERSION_CODE"
+          python3 tools/release-module/release_module.py assets --tag "$GITHUB_REF_NAME" \
+            --build "$RUNNER_TEMP/firmware/first" --staging "$RUNNER_TEMP/module" --apk "$apk" --out dist \
+            --source-commit "$(git rev-parse HEAD)" --idf-commit "$IDF_COMMIT" --container "$IDF_IMAGE"
 
-      - name: Remove keystore
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that may write to the repository. It builds nothing and sees no signing secrets.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: bash tools/release-module/publish.sh "$GITHUB_REF_NAME" "$COMMIT" "$PRERELEASE" dist

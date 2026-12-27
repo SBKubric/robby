@@ -137,6 +137,7 @@ static bool receive(channel_t *c, rec_view_t r, uint64_t now)
 {
     if (c->state == CH_WAIT_SETUP) {
         if (r.type != CH_SETUP || !(c->window = setup_read(r.body, r.len, c->key))) return false;
+        c->ota = (r.body[5] & 0x80) != 0;
         TRACE(channel_setup, c->window);
         c->ops->nonce(c->ctx, c->nonce);
         c->pending_line = wire_hello(c->nonce, c->handshake, sizeof c->handshake);
@@ -149,6 +150,9 @@ static bool receive(channel_t *c, rec_view_t r, uint64_t now)
         c->rx[r.len] = 0;
         if (c->state == CH_HANDSHAKE) {
             if (!c->hello_sent || c->finish_pending) return false;
+#ifdef ROBBY_OTA_NO_WIRE
+            return false; // Stand fixture: HFP and HELLO work, FINISH never sent.
+#endif
             c->pending_line = wire_finish(&c->wire, c->key, c->nonce, (const char *)r.body,
                                          c->handshake, sizeof c->handshake);
             mbedtls_platform_zeroize(c->key, sizeof c->key);
@@ -156,9 +160,11 @@ static bool receive(channel_t *c, rec_view_t r, uint64_t now)
             c->finish_pending = true;
             return c->pending_line != 0;
         }
-        if (!wire_read(&c->wire, (const char *)r.body, &c->command)) return false;
+        if (!wire_read_mode(&c->wire, (const char *)r.body, &c->command, c->ota)) return false;
+        c->last_rx = now; // A validated LINE can itself renew the live transport for its consumer.
         c->ops->command(c->ctx, &c->command, now);
         mbedtls_platform_zeroize(&c->command, sizeof c->command);
+        if (c->reject_command) return false;
         refresh_media(c);
         return true;
     }
@@ -180,19 +186,25 @@ static bool receive(channel_t *c, rec_view_t r, uint64_t now)
     return true;
 }
 
+static enum channel_close expiry(const channel_t *c, uint64_t now)
+{
+    if ((c->writing || c->waiting_write) && now >= c->write_since+2000) return CH_WRITE_TIMEOUT;
+    if (c->state == CH_WAIT_SETUP && now >= c->deadline) return CH_SETUP_TIMEOUT;
+    if (c->state == CH_HANDSHAKE && now >= c->deadline) return CH_HANDSHAKE_TIMEOUT;
+    if (c->state == CH_READY && c->window_closed && now >= c->window_since+2000) return CH_WINDOW_TIMEOUT;
+    if (c->state == CH_READY && now >= c->last_rx+(c->media.sid ? 3000u : 15000u))
+        return c->media.sid ? CH_AUDIO_TIMEOUT : CH_IDLE_TIMEOUT;
+    return 0;
+}
+
+bool channel_live_at(const channel_t *c, uint64_t now) { return c->state != CH_CLOSED && !expiry(c,now); }
+
 static bool expired(channel_t *c, uint64_t now)
 {
-    enum channel_close reason;
     if (c->state == CH_CLOSED) return true;
-    if ((c->writing || c->waiting_write) && now >= c->write_since+2000) reason = CH_WRITE_TIMEOUT;
-    else if (c->state == CH_WAIT_SETUP && now >= c->deadline) reason = CH_SETUP_TIMEOUT;
-    else if (c->state == CH_HANDSHAKE && now >= c->deadline) reason = CH_HANDSHAKE_TIMEOUT;
-    else if (c->state == CH_READY && c->window_closed && now >= c->window_since+2000) reason = CH_WINDOW_TIMEOUT;
-    else if (c->state == CH_READY && now >= c->last_rx+(c->media.sid ? 3000u : 15000u))
-        reason = c->media.sid ? CH_AUDIO_TIMEOUT : CH_IDLE_TIMEOUT;
-    else return false;
-    channel_close(c, reason);
-    return true;
+    enum channel_close reason = expiry(c,now);
+    if (reason) channel_close(c,reason);
+    return reason != 0;
 }
 
 void channel_feed(channel_t *c, const uint8_t *data, size_t n, uint64_t now)
@@ -230,9 +242,10 @@ static bool send_control(channel_t *c, uint64_t now, bool can_write)
     if (can_write) {
         channel_line_t msg;
         if (c->ops->line(c->ctx, &msg)) {
+            if (msg.type >= W_FW_QUERY && !c->ota) { channel_close(c, CH_PROTOCOL); return true; }
             char *line = (char *)c->tx+REC_HEADER;
             size_t n = wire_write(&c->wire, msg.type, msg.sid, msg.body, msg.len, line, sizeof c->tx-REC_HEADER);
-            submit(c, CH_LINE, (uint8_t *)line, n, now);
+            if (submit(c, CH_LINE, (uint8_t *)line, n, now)) c->tx_line = msg.type;
             return true;
         }
     } else if (c->ops->has_line(c->ctx)) {

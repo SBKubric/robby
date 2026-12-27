@@ -23,6 +23,10 @@ import java.util.concurrent.atomic.AtomicLong
 internal interface RunningBridge : LiveActionPort {
     fun cancel(scenarioId: String?)
     fun phoneIdle(atMillis: Long) = Unit
+    /** Once, as soon as [retire] reaches the bridge, and never after it. Until then the bridge begins no update. */
+    fun serve() = Unit
+    /** At once and without waiting: the bridge begins nothing new. [close] follows. */
+    fun retire() = Unit
     suspend fun close()
     /** After [close]: false while the module's only channel is still not free. */
     val released: StateFlow<Boolean> get() = alwaysReleased
@@ -131,6 +135,7 @@ internal class CallRuntime(
                     if (token == generation && settings.value === config) {
                         active = config to connection
                         connection.phoneIdle(lastPhoneIdle.get())
+                        connection.serve()
                     }
                 }
                 awaitCancellation()
@@ -168,6 +173,7 @@ internal class CallRuntime(
 
     private fun retire() {
         ++generation
+        active?.second?.retire()
         active?.second?.cancel(null)
         active = null
         status.value = CallStatus(paused = heldBy)

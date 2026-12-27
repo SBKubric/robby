@@ -15,7 +15,8 @@
 #define ROBBY_TRACE_TAGS(X) \
     X(hfp, 3) X(spp_open, 2) X(spp_close, 2) X(channel_open, 0) X(channel_setup, 1) \
     X(channel_handshake, 0) X(channel_ready, 0) X(channel_close, 1) X(call_link_lost, 1) \
-    X(auto_hangup, 3) X(hangup_denied, 1) \
+    X(auto_hangup, 3) X(hangup_denied, 1) X(ota_status, 3) X(ota_io, 3) X(ota_sel, 1) \
+    X(ota_boot, 2) X(ota_recovery, 1) X(ota_restart, 2) X(ota_queue, 1) \
     X(cind, 4) X(ccwa, 0) X(btrh, 1) X(ring, 0) X(clip, 0) X(clcc, 4) \
     X(at_response, 2) X(sco, 2) X(policy, 3) X(op, 2) X(op_expired, 3) \
     X(cmd, 3) X(reply, 2) X(fault, 1) X(drop_hfp, 1) X(drop_spp, 1) \

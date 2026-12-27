@@ -14,7 +14,10 @@ import kotlin.concurrent.thread
  * of its thread are two things. The next channel needs only the first one, for a stopped attempt can neither open a
  * transport nor use one, and a silent one is not heard either.
  */
-internal class ChannelLife {
+internal class ChannelLife(
+    /** Once, as soon as the transport is closed, whatever has become of the attempt's own thread. It may take its time. */
+    private val onTransportClosed: () -> Unit = {},
+) {
     enum class End {
         /** The transport is closed, and the thread has said its last word and ended. */
         OVER,
@@ -93,7 +96,11 @@ internal class ChannelLife {
             if (closing) return
             closing = true
             transport
-        } ?: return closed.countDown()
+        }
+        if (last == null) {
+            closed.countDown()
+            return onTransportClosed()
+        }
         thread(isDaemon = true, name = "Robby module close") {
             try {
                 while (last.settled.count > 0 && runCatching(last.probe).isFailure) {
@@ -104,6 +111,7 @@ internal class ChannelLife {
                 last.settled.await()
                 if (interrupted && last.connected) last.close()
                 closed.countDown()
+                onTransportClosed()
             } catch (_: Exception) {
                 // Nobody knows what is still open. A second close() may return at once and prove nothing.
             }

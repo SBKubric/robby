@@ -3,6 +3,7 @@ package com.sbkubric.robby.applets.module
 import com.sbkubric.robby.core.bridge.BridgeAudioCounters
 import com.sbkubric.robby.core.bridge.CallBridge.Effect
 import com.sbkubric.robby.core.bridge.CallBridge.Event
+import com.sbkubric.robby.core.module.FirmwareWire
 import com.sbkubric.robby.core.module.G711
 import com.sbkubric.robby.core.module.ModuleAudioFrame
 import com.sbkubric.robby.core.module.ModuleChannel
@@ -12,6 +13,7 @@ import com.sbkubric.robby.core.module.ModuleHandshake
 import com.sbkubric.robby.core.module.ModuleRecord
 import com.sbkubric.robby.core.module.ModuleWireException
 import com.sbkubric.robby.core.module.ModuleWireSession
+import com.sbkubric.robby.core.module.update.FirmwareUpdate
 import kotlinx.coroutines.delay
 import java.io.IOException
 import java.io.InputStream
@@ -58,6 +60,12 @@ internal class ModuleLink(
     private val toGsm: (ByteArray) -> ByteArray = { it },
     /** How long the worker may sleep without looking at [clock] and [trusted]. */
     private val maxWaitMillis: Long = 250,
+    /** This channel's share in the module's updates; null: it offers none. */
+    private val firmware: FirmwareUpdate.Channel? = null,
+    /** Whether the phone certainly has no call. Asked by the worker, and by the writer right before `fw_begin` leaves. */
+    private val phoneCalm: () -> Boolean = { false },
+    /** Whether the bridge that owns this channel may still begin an update. Asked under a lock: it must not wait. */
+    private val mayUpdate: () -> Boolean = { false },
 ) : AutoCloseable {
     private sealed interface Signal {
         /** A line of the handshake, not parsed yet. */
@@ -82,6 +90,7 @@ internal class ModuleLink(
     private val session = CompletableFuture<ModuleWireSession?>()
     private val calls = ModuleCalls({ isReady }, clock, frames)
     @Volatile private var writer: Thread? = null
+    @Volatile private var reader: Thread? = null
     val identity = Any()
 
     @Volatile private var hfp = false
@@ -135,20 +144,31 @@ internal class ModuleLink(
     /** Blocks until the channel is over. Use an instance once. */
     fun serve() {
         val key = ByteArray(ModuleHandshake.MODULE_KEY_BYTES).also(SecureRandom()::nextBytes)
-        val setup = ModuleChannel.setup(key, window)
+        val extended = firmware?.extended == true
+        val setup = ModuleChannel.setup(key, window, extended)
         try {
             prepareThread()
             heardAt = clock() // Not moved by the lines of the handshake.
-            thread(isDaemon = true, name = "Robby module reader") { guarded(ModuleClosure.CLOSED, ::read) }
+            reader = thread(isDaemon = true, name = "Robby module reader") {
+                guarded(ModuleClosure.CLOSED, ::read)
+                firmware?.closed(clock()) // Here, so that it follows everything that has been read.
+            }
             writer = thread(isDaemon = true, name = "Robby module writer") { guarded(ModuleClosure.WRITE_FAILED, ::write) }
             hand(setup)
             ModuleHandshake.accept(key, HandshakeInput(), HandshakeOutput()).use { wire ->
+                wire.firmware = extended
                 heardAt = clock()
                 silenceLimit = SILENCE_MS
                 initialStateDeadline = heardAt + HANDSHAKE_MS
                 keepAwake(true)
                 session.complete(wire)
-                run(wire)
+                try {
+                    run(wire)
+                } finally {
+                    // An answer to the update may have come before the end, and the reader still needs the keys for it.
+                    if (firmware?.listening() == true) reader?.join(READER_LIMIT_MS)
+                    while (firmware?.applying() == true) reader?.join(10)
+                }
             }
         } catch (e: ModuleWireException) {
             end(ModuleClosure.of(e.reason))
@@ -163,6 +183,7 @@ internal class ModuleLink(
             setup.body.fill(0)
             end(ModuleClosure.FAULT)
             writer?.interrupt() // The end may have come before the writer was known.
+            if (reader == null) firmware?.closed(clock())
             runCatching { onClosed(checkNotNull(ended.get())) }
             calls.lost()?.let { runCatching { onEvent(it) } }
             runCatching { publishMedia() }
@@ -188,23 +209,63 @@ internal class ModuleLink(
             signals.add(Signal.Line(ModuleChannel.checkLine(record.body)))
         }
         val wire = session.get() ?: return
-        while (ended.get() == null) {
+        // After the end only the module's answers to an update still matter: what has come of them is read to the last.
+        while (ended.get() == null || firmware?.listening() == true) {
             val record = ModuleChannel.FROM_MODULE.read(source) ?: return
-            val at = clock()
-            if (at >= readDeadline) return end(silence())
-            val signal = when (record.type) {
-                ModuleChannel.LINE -> {
-                    val frame = wire.readControl(ModuleChannel.checkLine(record.body).inputStream()) ?: return
-                    calls.heard(frame)
-                    Signal.Control(frame, at)
+            val at = firmware?.received(clock) ?: clock()
+            val signal = try {
+                if (at >= readDeadline) return end(silence())
+                when (record.type) {
+                    ModuleChannel.LINE -> {
+                        val frame = wire.readControl(ModuleChannel.checkLine(record.body).inputStream()) ?: return
+                        if (frame.type == ModuleControlType.FW_INFO || frame.type == ModuleControlType.FW_STATUS) {
+                            if (!heardOfUpdate(frame, at)) return end(ModuleClosure.UPDATE)
+                            Signal.Wake
+                        } else Signal.Control(frame, at)
+                    }
+                    ModuleChannel.AUDIO -> Signal.Audio(wire.decodeAudio(record.body), at)
+                    else -> Signal.AudioAck(ModuleChannel.audioAck(record), at)
                 }
-                ModuleChannel.AUDIO -> Signal.Audio(wire.decodeAudio(record.body), at)
-                else -> Signal.AudioAck(ModuleChannel.audioAck(record), at)
+            } finally {
+                firmware?.applied()
             }
+            if (signal is Signal.Control) calls.heard(signal.frame)
             heardAt = at
             if (signals.size >= MAX_UNREAD) return end(ModuleClosure.QUEUE_FULL)
             signals.add(signal)
+            if (signal is Signal.Control) heardOfCalls(signal.frame, at)
         }
+    }
+
+    // The update hears of everything from the reader, in the order in which it has come and before the end of the channel:
+    // the worker may be held up, and after the end it applies nothing. False: the channel has to be closed.
+    private fun heardOfUpdate(frame: ModuleControlFrame, at: Long): Boolean {
+        if (firmware == null) return false
+        if (frame.type == ModuleControlType.FW_INFO) return firmware.info(FirmwareWire.info(frame.payload), at)
+        val status = try {
+            FirmwareWire.status(frame.payload)
+        } catch (_: ModuleWireException) {
+            null
+        }
+        return firmware.status(status, at)
+    }
+
+    private var hfpHeard = false // Reader only, like the next one.
+    private var callHeard = false
+
+    /** Whether these reports are right is up to the worker. */
+    private fun heardOfCalls(report: ModuleControlFrame, at: Long) {
+        if (firmware == null) return
+        val known = hfpHeard && callHeard
+        when (report.type) {
+            ModuleControlType.HFP -> hfpHeard = true
+            ModuleControlType.CALL -> {
+                callHeard = true
+                firmware.called(idle = report.payload.size >= 6 && report.payload[0] == 0.toByte() && report.payload[5] == 0.toByte())
+            }
+            else -> Unit
+        }
+        if (!known && hfpHeard && callHeard) firmware.ready(at)
     }
 
     private fun write() {
@@ -285,6 +346,7 @@ internal class ModuleLink(
             // Everything that has already come precedes the verdict on what has not.
             receiveAll()
             if (!alive()) return
+            if (firmware?.expired(clock()) == true) return end(ModuleClosure.UPDATE)
             publishMedia() // The owner may have released the call meanwhile.
             val sid = publishedAudio
             if (sid != null && !stateUpdatePending()) audio.tick(clock()) { pollPcm(sid) }
@@ -294,6 +356,7 @@ internal class ModuleLink(
                 pingAt = clock() + PING_MS
                 keepAwake(true)
             }
+            if (!writing && firmware != null && !sendOverdueAck()) sendFirmware(wire, firmware)
             if (!writing && !stateUpdatePending()) sendAudio(wire)
 
             poll(minOf(audio.wakeAt(writerFree = !writing), if (writing) writeDeadline else pingAt, readDeadline, initialStateDeadline))
@@ -445,6 +508,25 @@ internal class ModuleLink(
         else -> return false
     } || !calls.canWrite(command) || signals.any { it is Signal.Control && calls.contradicts(command, it.frame) }
 
+    /**
+     * `fw_begin` is encoded by the writer after the last check, like a hangup: until then any call may take the line away, and
+     * that must use up no number.
+     */
+    private fun sendFirmware(wire: ModuleWireSession, firmware: FirmwareUpdate.Channel) {
+        val request = firmware.next(clock()) { mayUpdate() && calm() } ?: return
+        if (request.type != ModuleControlType.FW_BEGIN) {
+            return hand(ModuleChannel.line(wire.encodeControl(request.type, 0, request.body)))
+        }
+        hand(Job(
+            permitted = { firmware.mayBegin(calm(), mayUpdate) },
+            unneeded = { true },
+            record = { ModuleChannel.line(wire.encodeControl(request.type, 0, request.body)) },
+        ))
+    }
+
+    /** Any thread: by all that is known here, and by all that has come and waits to be applied, there is no call. */
+    private fun calm(): Boolean = calls.quiet() && commands.isEmpty() && !stateUpdatePending() && phoneCalm()
+
     private fun sendAudio(wire: ModuleWireSession) {
         when (val next = audio.next(clock())) {
             is ModuleAudio.Outgoing.Audio -> {
@@ -518,6 +600,18 @@ internal class ModuleLink(
 
     override fun close() = end(ModuleClosure.HEADSET_LOST)
 
+    /** The update's own timer, on any thread and without waiting: this channel's threads may hang and see no deadline. */
+    fun updateExpired() = end(ModuleClosure.UPDATE)
+
+    /**
+     * For whoever knows that the transport is closed, on a thread that may wait a little: an update ends with it even if
+     * neither the worker nor the reader comes back.
+     */
+    fun transportClosed() {
+        reader?.join(READER_LIMIT_MS)
+        firmware?.closed(clock())
+    }
+
     private companion object {
         const val PCM_BYTES = 320
         const val HANDSHAKE_MS = 5_000L
@@ -526,5 +620,7 @@ internal class ModuleLink(
         const val CALL_SILENCE_MS = 3_000L
         const val WRITE_MS = 2_000L
         const val MAX_UNREAD = 64
+        /** Reading ends with the transport; this is for one that does not. */
+        const val READER_LIMIT_MS = 1_000L
     }
 }

@@ -21,6 +21,13 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
 
+      - name: Test the release helper and check the compatibility table
+        run: |
+          python3 tools/release-module/test_release_module.py
+          python3 tools/release-module/release_module.py table
+
       - name: Test :core and build debug APK
         run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
 
+      - name: Check module files in the debug APK
+        run: python3 tools/release-module/release_module.py check-apk app/build/outputs/apk/debug/app-debug.apk

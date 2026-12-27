@@ -57,12 +57,14 @@ import com.sbkubric.robby.applets.bridge.CallStatus
 import com.sbkubric.robby.applets.bridge.ModuleAccess
 import com.sbkubric.robby.checks.ServerPhoneChecks
 import com.sbkubric.robby.core.bridge.SipAccount
+import com.sbkubric.robby.core.module.RunningFirmware
+import com.sbkubric.robby.core.module.line
 import com.sbkubric.robby.ui.BackTopBar
 import kotlinx.coroutines.launch
 import java.io.IOException
 
 @Composable
-internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, onBack: () -> Unit) {
+internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, moduleFirmware: RunningFirmware, onBack: () -> Unit) {
     val snapshot by store.state.collectAsState()
     val opened = remember { snapshot }
     val initial = remember { opened.settings ?: CallSettings() }
@@ -86,6 +88,7 @@ internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, on
         ) {
             Text(stringResource(R.string.calls_description))
             CallReadiness(status, snapshot)
+            Text(moduleFirmware.line())
             if (snapshot.storageError) CallError(R.string.calls_error_storage)
             if (stale && !snapshot.storageError) CallError(R.string.calls_error_stale)
             val editable = !busy && !stale && !snapshot.storageError
@@ -171,6 +174,11 @@ internal fun CallReadiness(status: CallStatus, calls: CallSettingsStore.Snapshot
     if (active) status.paused?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     Text(stringResource(if (active && status.sipReady) R.string.calls_sip_ready else R.string.calls_sip_waiting))
     Text(stringResource(if (active && status.moduleReady) R.string.calls_module_ready else R.string.calls_module_waiting))
+    if (active && status.updating) Text(stringResource(R.string.calls_module_updating))
+    if (active) for (feature in status.unavailable) {
+        Text(feature.name)
+        Text(feature.reason, color = MaterialTheme.colorScheme.error)
+    }
     // Never expose arbitrary diagnostics from the adapters in the settings UI; the module's reasons are a fixed list.
     if (active && status.problem != null) CallError(R.string.calls_connection_problem)
     if (active && !status.moduleReady) status.moduleProblem?.let { Text(it.sentence, color = MaterialTheme.colorScheme.error) }

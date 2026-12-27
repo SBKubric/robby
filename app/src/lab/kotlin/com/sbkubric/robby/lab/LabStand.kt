@@ -13,6 +13,7 @@ import com.sbkubric.robby.checks.ServerPhoneChecks
 import com.sbkubric.robby.core.applet.CallState
 import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.log.RunStatus
+import com.sbkubric.robby.core.module.FirmwareImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,7 +30,12 @@ import java.time.temporal.ChronoUnit
 import kotlin.concurrent.thread
 
 /** [saved]: when the report on disk was last written; it also survives the process. */
-internal data class LabUi(val running: Boolean = false, val progress: LabProgress? = null, val saved: Instant? = null)
+internal data class LabUi(
+    val running: Boolean = false, val progress: LabProgress? = null, val saved: Instant? = null, val firmware: LabFirmwareUi = LabFirmwareUi(),
+)
+
+/** The check of the firmware update. [problem]: the string that tells why there are no results. */
+internal data class LabFirmwareUi(val running: Boolean = false, val results: List<LabFaultResult> = emptyList(), val problem: Int? = null)
 
 /**
  * Owns the series, so it outlives the screen. The process is kept alive by the app's own always-on foreground service,
@@ -48,6 +54,13 @@ internal class LabStand private constructor(private val app: Context) {
     private val file = File(app.noBackupFilesDir, "rfcomm-lab.csv")
     private val state = MutableStateFlow(LabUi(saved = savedAt()))
     private var lab: RfcommLab? = null
+    private var firmwareCheck: FirmwareCheck? = null
+
+    /** Before its [lab] exists it can only be told not to begin. */
+    private class FirmwareCheck {
+        var stopped = false
+        var lab: FirmwareLab? = null
+    }
 
     val ui: StateFlow<LabUi> = state.asStateFlow()
 
@@ -66,7 +79,7 @@ internal class LabStand private constructor(private val app: Context) {
     fun leave(screen: Any) {
         shown = false
         presence.leave(screen)
-        if (lab == null) bluetooth.close()
+        if (lab == null && firmwareCheck == null) bluetooth.close()
     }
 
     suspend fun device(): LabDevice = withContext(Dispatchers.IO) { bluetooth.look(address()) }
@@ -77,7 +90,7 @@ internal class LabStand private constructor(private val app: Context) {
     /** Call from the visible screen: that is when Android lets the foreground service start. */
     @Synchronized
     fun start(series: LabSeries, holdActive: Boolean) {
-        if (lab != null) return
+        if (lab != null || firmwareCheck != null) return
         container.serviceLauncher.start()
         val started = Instant.now().truncatedTo(ChronoUnit.SECONDS)
         val address = address()
@@ -113,9 +126,61 @@ internal class LabStand private constructor(private val app: Context) {
         }
     }
 
+    /** Against the ordinary firmware, over the bridge's own channel. Call from the visible screen, like [start]. */
+    @Synchronized
+    fun checkFirmware(faults: List<LabFault>) {
+        if (lab != null || firmwareCheck != null) return
+        container.serviceLauncher.start()
+        val check = FirmwareCheck().also { firmwareCheck = it }
+        claim.take(check)
+        state.update { it.copy(firmware = LabFirmwareUi(running = true)) }
+        val awake = power
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Robby:firmware-lab")
+            .apply { setReferenceCounted(false) }
+        awake.acquire(FirmwareLab.LIMIT_MS)
+        thread(name = "Robby lab firmware") {
+            var problem: Int? = null
+            try {
+                problem = runBlocking { container.firmware.image() }?.let { runCheck(check, it, faults) } ?: R.string.lab_firmware_no_image
+            } finally {
+                checked(check, problem.takeIf { it != 0 })
+                if (awake.isHeld) awake.release()
+            }
+        }
+    }
+
+    /** The string of the problem, or 0. */
+    private fun runCheck(check: FirmwareCheck, image: FirmwareImage, faults: List<LabFault>): Int {
+        if (!runBlocking { claim.await() }) return R.string.lab_bridge_stuck
+        val address = address()
+        bluetooth.look(address)
+        val next = FirmwareLab({ bluetooth.socket(address) }, image, SystemClock::elapsedRealtime, Thread::sleep) { results ->
+            state.update { it.copy(firmware = it.firmware.copy(results = results)) }
+        }
+        synchronized(this) {
+            if (check.stopped) return 0
+            check.lab = next
+        }
+        val named = next.run(faults) != null
+        next.awaitClosed() // The bridge needs the module's only channel.
+        return if (named || synchronized(this) { check.stopped }) 0 else R.string.lab_firmware_no_module
+    }
+
+    @Synchronized
+    private fun checked(done: FirmwareCheck, problem: Int?) {
+        firmwareCheck = null
+        if (!shown) bluetooth.close()
+        claim.release(done)
+        state.update { it.copy(firmware = it.firmware.copy(running = false, problem = problem)) }
+    }
+
     @Synchronized
     fun stop() {
         lab?.stop()
+        firmwareCheck?.let {
+            it.stopped = true
+            it.lab?.stop()
+        }
     }
 
     @Synchronized

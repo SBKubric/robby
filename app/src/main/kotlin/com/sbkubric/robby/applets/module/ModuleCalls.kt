@@ -315,6 +315,10 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
         }
     }
 
+    /** The module has reported that there is neither a call nor SCO, and no bridge has anything left to do with one. */
+    @Synchronized
+    fun quiet(): Boolean = state == State.IDLE && !sco && binding == null
+
     @Synchronized
     fun lost(): Event? = binding?.takeUnless { it.released }?.let { Event.ModuleLost(it.id) }
 

@@ -92,6 +92,31 @@ class CallRuntimeTest {
     }
 
     @Test
+    fun `a bridge is retired at the very moment it is stopped or held and not when its close begins`() = runBlocking<Unit> {
+        settings.value = CallSettings(enabled = true)
+        for (hold in listOf(false, true)) {
+            val opened = CompletableDeferred<Unit>()
+            val runtime = CallRuntime(this, settings, status) { _, _ ->
+                object : RunningBridge by connection {
+                    override fun phoneIdle(atMillis: Long) { opened.complete(Unit) }
+                    override fun retire() { changes.trySend("retired") }
+                }
+            }
+            runtime.start()
+            withTimeout(2_000) { opened.await() }
+            if (hold) runtime.hold(STAND) else {
+                runtime.stop()
+                assertEquals("retired", changes.tryReceive().getOrNull(), "Nothing else has had a chance to run")
+                assertEquals("cancel:null", changes.tryReceive().getOrNull())
+                assertEquals("closed", withTimeout(2_000) { changes.receive() })
+                continue
+            }
+            assertEquals(listOf("retired", "cancel:null", "closed"), List(3) { changes.tryReceive().getOrNull() })
+            runtime.stop()
+        }
+    }
+
+    @Test
     fun `a held bridge releases the module and returns only after resume with untouched settings`() = runBlocking<Unit> {
         val draining = CompletableDeferred<Unit>()
         val retired = CompletableDeferred<Unit>()

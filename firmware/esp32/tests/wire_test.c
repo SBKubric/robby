@@ -11,6 +11,58 @@ static size_t unhex(uint8_t *out, const char *hex)
     return n;
 }
 
+#define OTA_LINE(name, seq, data) "{\"v\":1,\"type\":\"" name "\",\"sid\":\"0000000000000000\",\"seq\":\"" seq "\",\"data\":\"" data "\"}\n"
+#define SHA_ABC "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#define VER "302e322e302d726331"
+static void ota_vectors(wire_t w)
+{
+    const struct { unsigned type; bool inbound; const char *line, *body; } vectors[] = {
+        {11, true, OTA_LINE("fw_query", "00000000", "gd9CpGEUJ3NVIx70y6zfuQ=="), ""},
+        {12, false, OTA_LINE("fw_info", "00000002", "mrVswd1ZF9MG5avovdDPgQBOcM6ES5CX5hirt7dyjyq0aK1nUkTk34crUrwgi8/RHTu02TPOQkNU6JtXGMsM"), "000900000003" SHA_ABC VER},
+        {13, true, OTA_LINE("fw_begin", "00000001", "O3seEfk/47HQX5T5C5RuGEUzyevR+hqLQERP9yH+8YHRBdUyIXD5u9BUr9w8UbEsu9fDRZGm4KgYUueq9Diuna+B"), "0102030400000003" SHA_ABC "09" VER},
+        {16, false, OTA_LINE("fw_status", "00000003", "RmQxqNZlUJppWQWRtEhxj7JQhHuiIWSKqHc="), "01020304010000000000"},
+        {14, true, OTA_LINE("fw_data", "00000002", "+DsU1h9zEWoXRXJweLkTJ01w4ugviqMOcuVh"), "0102030400000000616263"},
+        {16, false, OTA_LINE("fw_status", "00000004", "DKI26FF0yhhUc1jAsXAszvDzUgw4i/MjMYU="), "01020304020000000003"},
+        {15, true, OTA_LINE("fw_end", "00000003", "alnkqpIynLurpyYDEeSSjfrH7uI="), "01020304"},
+    };
+    w.tcp_tx = 2;
+    for (unsigned i = 0; i < sizeof vectors/sizeof *vectors; ++i) {
+        uint8_t expected[72], record[256];
+        size_t len = unhex(expected,vectors[i].body), n = strlen(vectors[i].line);
+        if (vectors[i].inbound) {
+            wire_frame_t f;
+            assert(wire_read(&w,vectors[i].line,&f));
+            assert(!f.sid && f.type == vectors[i].type && f.len == len && !memcmp(f.body,expected,len));
+        } else {
+            char line[256];
+            assert(wire_write(&w,vectors[i].type,0,expected,len,line,sizeof line) == n);
+            assert(!memcmp(line,vectors[i].line,n));
+            assert(rec_put(record,sizeof record,2,(uint8_t *)line,n)==n+4);
+            assert(record[0]==0xa5 && record[1]==2 && wire_get(record+2,2)==n);
+            assert(!memcmp(record+4,vectors[i].line,n));
+        }
+    }
+    char line[256];
+    wire_frame_t frame;
+    wire_t v = w;
+    v.tcp_rx=2;
+    memcpy(v.keys[1],v.keys[0],16); // Make tag/key valid too; only direction disqualifies this record.
+    assert(!wire_read(&v,vectors[1].line,&frame)); // Valid ciphertext, wrong direction.
+    uint8_t body[72];
+    size_t n=unhex(body,vectors[1].body);
+    v=w; body[1]=8;
+    assert(!wire_write(&v,W_FW_INFO,0,body,n,line,sizeof line));
+    v=w; n=unhex(body,"010203047f0000000000");
+    assert(!wire_write(&v,W_FW_STATUS,0,body,n,line,sizeof line));
+    v=w; n=unhex(body,"010203047f0300000000");
+    assert(wire_write(&v,W_FW_STATUS,0,body,n,line,sizeof line));
+    v=w; n=unhex(body,"010203047f0700000000");
+    assert(wire_write(&v,W_FW_STATUS,0,body,n,line,sizeof line));
+    v=w; n=unhex(body,"01020304030000000003");
+    assert(wire_write(&v,W_FW_STATUS,0,body,n,line,sizeof line));
+    puts("Wire OTA: seven exact vectors, outer frame, direction, length and phase checks");
+}
+
 int main(void)
 {
     const char hello[] = "{\"v\":1,\"type\":\"hello\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"}\n";
@@ -29,6 +81,7 @@ int main(void)
     assert(!w.ready);
     assert(wire_finish(&w, key, c, challenge, line, sizeof line) == strlen(finish));
     assert(strcmp(line, finish) == 0);
+    ota_vectors(w);
 
     const char body[] = "{\"state\":\"ringing\"}";
     const uint64_t sid = UINT64_C(0x0102030405060708);

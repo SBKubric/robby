@@ -1,6 +1,7 @@
 package com.sbkubric.robby
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.sbkubric.robby.applets.AndroidDeviceName
 import com.sbkubric.robby.applets.battery.BatteryWatchPrefs
@@ -13,11 +14,13 @@ import com.sbkubric.robby.applets.bridge.ServerBridge
 import com.sbkubric.robby.applets.bridge.batteryWarning
 import com.sbkubric.robby.applets.bridge.stuckWarning
 import com.sbkubric.robby.applets.bridge.windowWarning
+import com.sbkubric.robby.applets.module.ModuleFirmware
 import com.sbkubric.robby.applets.module.ModuleTuning
 import com.sbkubric.robby.applets.call.AndroidContactNames
 import com.sbkubric.robby.applets.call.CallReadings
 import com.sbkubric.robby.applets.call.CallWatchPrefs
 import com.sbkubric.robby.applets.call.TelephonyCallState
+import com.sbkubric.robby.applets.call.phoneCalm
 import com.sbkubric.robby.applets.sms.AndroidSmsSender
 import com.sbkubric.robby.applets.sms.SmsSendPrefs
 import com.sbkubric.robby.applets.system.ScenarioNotifier
@@ -58,6 +61,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import java.io.FileNotFoundException
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -100,6 +104,19 @@ class AppContainer(context: Context, moduleTuning: ModuleTuning) {
      */
     val callReadings = CallReadings(CallWatch(CallWatchPrefs(appContext), AndroidContactNames(appContext)), appScope)
 
+    /** The external module's updates; they outlive the bridges, whose channels they use. */
+    internal val firmware = ModuleFirmware(
+        appScope, activityLog, clock::instant, SystemClock::elapsedRealtime,
+        assets = { name ->
+            try {
+                appContext.assets.open(name)
+            } catch (_: FileNotFoundException) {
+                null
+            }
+        },
+        calm = { phoneCalm(appContext) },
+    )
+
     internal val calls: CallRuntime = CallRuntime(
         appScope, callSettings.settings, callStatus, ModuleAccess(appContext)::awakeAllowed,
         onRestricted = { appScope.launch { activityLog.add(batteryWarning(clock.instant())) } },
@@ -107,7 +124,7 @@ class AppContainer(context: Context, moduleTuning: ModuleTuning) {
     ) { config, publish ->
         ServerBridge.open(
             appContext, config, { callSettings.settings.value === config }, callReadings::isCurrent, publish,
-            windowRefused = { appScope.launch { activityLog.add(windowWarning(clock.instant())) } }, moduleTuning,
+            windowRefused = { appScope.launch { activityLog.add(windowWarning(clock.instant())) } }, moduleTuning, firmware,
         ) { run ->
             appScope.launch { activityLog.update(run) }
         }

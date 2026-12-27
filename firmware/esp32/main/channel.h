@@ -41,7 +41,8 @@ typedef struct {
     uint8_t rx[WIRE_LINE+1], tx[512], key[32], nonce[32];
     char handshake[160];
     size_t pending_line, writing;
-    bool hello_sent, finish_pending, waiting_write, window_closed, ack_pending;
+    bool hello_sent, finish_pending, waiting_write, window_closed, ack_pending, ota, reject_command;
+    enum wire_type tx_line;
     uint64_t deadline, last_rx, last_ping, write_since, window_since, ack_since, audio_at;
     uint32_t peer_ack, seen_slot;
     uint8_t outstanding[CHANNEL_OUTSTANDING_CAP], depth, window;
@@ -60,6 +61,8 @@ void channel_close(channel_t *, enum channel_close);
 void channel_feed(channel_t *, const uint8_t *, size_t, uint64_t arrived);
 void channel_step(channel_t *, uint64_t now, bool writable);
 void channel_written(channel_t *, bool ok, size_t len, uint64_t now);
+// Observes transport timeouts without mutating writer or closing the channel.
+bool channel_live_at(const channel_t *, uint64_t now);
 #ifdef CONFIG_ROBBY_TRACE
 // Call at the actual transport submission, not on completion of the write.
 void channel_dispatched(channel_t *, uint64_t now);

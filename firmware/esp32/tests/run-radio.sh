@@ -11,15 +11,21 @@ mkdir -p "$include/driver" "$include/freertos"
 for header in driver/gpio.h esp_bt.h esp_timer.h freertos/FreeRTOS.h freertos/semphr.h freertos/task.h nvs.h sdkconfig.h esp_random.h; do
     touch "$include/$header"
 done
+test=tests/radio_test.c
 build_radio() {
     out=$1
     shift
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
         -I main -I "$include" -I "$mbed/include" \
         -isystem "$idf/bt/host/bluedroid/api/include/api" -isystem "$idf/esp_common/include" \
-        "$@" tests/radio_test.c main/policy.c main/setup.c main/pcm.c main/wire.c main/channel.c main/rec.c main/ulaw.c \
+        "$@" "$test" main/policy.c main/setup.c main/pcm.c main/wire.c main/channel.c main/rec.c main/ulaw.c main/firmware_update.c \
         build-host/mbedtls/library/libmbedcrypto.a -o "$out"
 }
+if [ "${1:-}" = --build-only ]; then # Another test over the same fakes: its source and the program to build.
+    test=$2
+    build_radio "$3"
+    exit 0
+fi
 if [ "${1:-}" != trace ]; then
     build_radio build-host/radio_test
     build-host/radio_test "$@"

@@ -33,6 +33,7 @@ class CallReceiver : BroadcastReceiver() {
 
         val container = context.appContainer
         val time = container.clock.instant()
+        container.firmware.updates.phone(state) // The line first, then the scenarios that may ask for it.
         val phoneIdle = if (state == CallState.IDLE) SystemClock.elapsedRealtime() else null
         val events = container.callReadings.add(state, number, time, numberExpected)
         phoneIdle?.let(container.calls::phoneIdle)

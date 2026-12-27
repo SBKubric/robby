@@ -80,6 +80,9 @@ static struct {
     struct cleanup cleanup;
     bool early_active, sco_seen, clcc_outgoing, clcc_conference;
     enum auto_code phone_veto;
+    bool fw_lease, fw_inhibit, fw_suppressed, fw_ring_pending, fw_idle_notify, fw_stopping;
+    bool hf_connected, fw_sco_busy;
+    uint64_t fw_quiet_from;
 #endif
     call_policy_t policy;
     enum operation op;
@@ -142,7 +145,71 @@ static bool live(void)
 {
     return r.spp && r.spp == atomic_load_explicit(&live_spp,memory_order_acquire);
 }
-static bool ready(void) { return r.online && r.slc && !r.blocked && !r.fault && live(); }
+static bool ready(void) { return r.online && r.slc && !r.blocked && !r.fault && !r.fw_stopping && live(); }
+
+static bool fw_indicators_idle(void) { return r.call == 0 && r.setup == 0 && r.held == 0 && !r.ccwa; }
+
+static void fw_reconcile_episode(void)
+{
+    // Follow HFP, not Wire policy, which is reset on CLOSE and may be absent.
+    if (r.call > 0 || r.setup > 0 || r.held > 0 || r.ccwa) r.fw_ring_pending = false;
+    if ((r.fw_lease || r.fw_inhibit) && r.setup == ESP_HF_CALL_SETUP_STATUS_INCOMING)
+        r.fw_suppressed = true;
+    if (fw_indicators_idle() && !r.fw_ring_pending) r.fw_suppressed = false;
+}
+
+static bool fw_quiet(uint64_t now)
+{
+    return fw_indicators_idle() && !r.sco && !r.fw_sco_busy &&
+        r.policy.state == CALL_IDLE && !r.policy.checked_sid && !r.policy.owner && !r.policy.answer_by &&
+        !r.cleanup.reason && !r.at_desync && r.op == AT_NONE && !r.answer_gap_by && !r.media.sid &&
+        !r.fw_suppressed && now >= r.fw_quiet_from+1000;
+}
+
+bool radio_fw_acquire(uint32_t epoch)
+{
+    enter();
+    bool ok = r.epoch == epoch && ready() && !r.fw_inhibit && !r.fw_lease && fw_quiet(now_ms());
+    if (ok) r.fw_lease = true;
+    leave();
+    return ok;
+}
+
+void radio_fw_release(void) { enter(); r.fw_lease = false; leave(); }
+
+void radio_fw_inhibit(bool inhibit) { enter(); r.fw_inhibit = inhibit; leave(); }
+
+void radio_fw_notify_idle(uint32_t epoch)
+{
+    enter(); if (r.epoch == epoch && ready()) r.fw_idle_notify = true; leave();
+}
+
+bool radio_fw_reserve_recovery(void)
+{
+    enter();
+    // Unknown indicators, SCO negotiation, or a bare RING do not prove idle.
+    bool idle = r.slc && fw_indicators_idle() && !r.sco && !r.fw_sco_busy && !r.fw_ring_pending &&
+        !r.fw_stopping && now_ms() >= r.fw_quiet_from+1000;
+    if (idle) r.fw_stopping = true;
+    leave();
+    return idle;
+}
+
+void radio_fw_disconnect(void)
+{
+    esp_bd_addr_t peer;
+    enter();
+    r.fw_stopping = true;
+    bool hfp = r.owns && (r.slc || r.hf_connected);
+    if (hfp) memcpy(peer,r.owner,sizeof peer);
+    leave();
+    if (hfp) (void)esp_hf_client_disconnect(peer);
+}
+
+bool radio_fw_hfp_open(void)
+{
+    enter(); bool hfp = r.slc || r.hf_connected; leave(); return hfp;
+}
 #endif
 
 #if defined(CONFIG_ROBBY_RFCOMM_LAB)
@@ -295,6 +362,9 @@ static esp_err_t query(enum operation op, uint64_t now)
 
 static void state_changed(uint64_t now)
 {
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+    fw_reconcile_episode();
+#endif
     if (!ready() || op_expired(now)) return;
     enum call_state s = observed(), old = r.policy.state;
     // callsetup=0 may precede call=1 even on a successful ATA. Tolerate only
@@ -534,6 +604,7 @@ static void apply_drop_hfp(void)
     if (r.slc && r.owns) (void)esp_hf_client_disconnect(r.owner);
     r.slc = r.sco = r.ccwa = false;
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
+    r.fw_sco_busy = false;
     if (r.cleanup.reason && r.op != AT_AUTO_END)
         TRACE(auto_hangup, r.cleanup.reason, 0, r.cleanup.veto ? r.cleanup.veto :
               r.early_active ? AUTO_EARLY_ACTIVE : AUTO_NO_HFP);
@@ -749,13 +820,22 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
         }
         if (p->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_CONNECTED) {
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
+            r.hf_connected = true;
+            r.fw_quiet_from = now_ms();
             if (r.cleanup.reason) cleanup_finish(AUTO_NO_HFP, false);
 #endif
             r.call = r.setup = r.held = -1;
             r.ccwa = false;
         } else if (p->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_SLC_CONNECTED) {
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+            r.hf_connected = true;
+#endif
             r.slc = true; r.at_desync = false;
         } else if (p->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+            r.hf_connected = false;
+            r.fw_suppressed = r.fw_ring_pending = r.fw_idle_notify = false;
+#endif
             r.slc = false;
             TRACE(hfp, p->conn_stat.state, r.slc, 1);
             drop_hfp();
@@ -786,6 +866,7 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
 #endif
         r.sco = sco;
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
+        r.fw_sco_busy = p->audio_stat.state != ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED;
         if (sco && (r.policy.attempted || r.cleanup.reason)) r.sco_seen = true;
 #endif
         r.sync = sync;
@@ -800,6 +881,9 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
         break;
     }
     case ESP_HF_CLIENT_CIND_CALL_EVT:
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        if (r.call != (int)p->call.status) r.fw_quiet_from = now_ms();
+#endif
         r.call = p->call.status;
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
         if (r.call == 1 && r.op == AT_ANSWER) r.early_active = true;
@@ -811,6 +895,8 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
     case ESP_HF_CLIENT_CIND_CALL_SETUP_EVT:
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
         // A handset pickup can clear callsetup before OK, with call=1 delayed.
+        if (r.setup != (int)p->call_setup.status) r.fw_quiet_from = now_ms();
+        r.fw_ring_pending = false; // An explicit callsetup report supersedes a bare RING.
         if (r.op == AT_ANSWER && r.setup == ESP_HF_CALL_SETUP_STATUS_INCOMING && !p->call_setup.status)
             r.early_active = true;
 #endif
@@ -820,6 +906,9 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
         state_changed(now_ms());
         break;
     case ESP_HF_CLIENT_CIND_CALL_HELD_EVT:
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        if (r.held != (int)p->call_held.status) r.fw_quiet_from = now_ms();
+#endif
         r.held = p->call_held.status;
         TRACE(cind, 2, r.call, r.setup, r.held);
         if (!r.call && !r.setup && !r.held) r.ccwa = false;
@@ -831,12 +920,21 @@ static void hf_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_t *p)
         if (event == ESP_HF_CLIENT_CCWA_EVT) TRACE_EVENT(ccwa);
         else TRACE(btrh, p->btrh.status);
 #endif
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        r.fw_quiet_from = now_ms();
+        if (r.fw_lease || r.fw_inhibit) r.fw_suppressed = true;
+#endif
         r.ccwa = true;
         state_changed(now_ms());
         break;
     case ESP_HF_CLIENT_RING_IND_EVT:
         TRACE_EVENT(ring);
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
+        r.fw_quiet_from = now_ms();
+        if (r.fw_lease || r.fw_inhibit) {
+            r.fw_suppressed = true;
+            r.fw_ring_pending = r.call <= 0 && r.setup <= 0 && r.held <= 0 && !r.ccwa;
+        }
         if (r.cleanup.reason && (r.cleanup.seen_active || r.answer_gap_by)) r.cleanup.veto = AUTO_CHANGED;
         if (r.op == AT_END_WAIT_SCO || r.op == AT_END_CHECK) r.phone_veto = AUTO_CHANGED;
         if (r.answer_gap_by && !r.cleanup.reason) { policy_link(&r.policy); fault(); }
@@ -1109,6 +1207,11 @@ void radio_tick(uint64_t now)
     }
     if (r.was_low && !r.long_done && now-r.pressed >= 5000) { r.long_done = true; forget(); }
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
+    if (r.fw_stopping) { leave(); return; }
+    if (r.fw_idle_notify && ready() && !r.fw_lease && fw_quiet(now)) {
+        r.fw_idle_notify = false;
+        publish();
+    }
     cleanup_step(now);
     phone_hangup_step(now);
     if (r.op == AT_END && !ready() && now >= r.op_by) drop_hfp();
@@ -1179,8 +1282,12 @@ void radio_init(void)
     ESP_ERROR_CHECK(esp_bt_gap_set_scan_mode(r.owns ? ESP_BT_CONNECTABLE : ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE));
     r.connectable = r.owns;
     ESP_ERROR_CHECK(esp_hf_client_register_callback(hf_cb));
+#ifndef ROBBY_OTA_NO_HFP
     ESP_ERROR_CHECK(esp_hf_client_init());
     ESP_ERROR_CHECK(esp_hf_client_register_audio_data_callback(audio_cb));
+#else
+    (void)audio_cb; // The fixture starts the controller/SPP, but never initializes HFP.
+#endif
     ESP_ERROR_CHECK(esp_spp_register_callback(spp_cb));
     esp_spp_cfg_t spp = BT_SPP_DEFAULT_CONFIG();
     spp.mode = ESP_SPP_MODE_CB; // The IDF default is VFS; setup uses DATA_IND and esp_spp_write.
@@ -1197,12 +1304,13 @@ bool radio_online(uint32_t epoch)
     enter();
     bool ok = r.epoch == epoch && r.spp && r.slc && !r.fault && !r.blocked && !r.at_desync;
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
-    ok = ok && live();
+    ok = ok && live() && !r.fw_stopping;
 #endif
     if (ok) {
         r.online = true;
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
         r.early_active = r.sco_seen = false;
+        fw_reconcile_episode();
 #endif
         r.head = r.count = 0;
         r.last_audio_sid = r.last_audio_token = 0;
@@ -1229,6 +1337,9 @@ void radio_down(uint32_t epoch)
         cleanup_arm(now);
 #endif
         r.online = false;
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        r.fw_idle_notify = false;
+#endif
         r.head = r.count = 0;
         r.last_audio_sid = r.last_audio_token = 0;
         policy_link(&r.policy);
@@ -1278,6 +1389,14 @@ void radio_command(uint32_t epoch, const wire_frame_t *f, uint64_t now)
           f->len != 4 || (uint32_t)wire_get(f->body, 4) == r.policy.token);
     if (r.epoch != epoch || !ready() || f->type == W_PING) goto done;
     uint32_t token = f->len == 4 ? (uint32_t)wire_get(f->body, 4) : r.policy.token;
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+    if ((r.fw_lease || r.fw_inhibit || r.fw_suppressed) &&
+        (f->type == W_CHECK || f->type == W_ANSWER || f->type == W_HANGUP ||
+         f->type == W_AUDIO_START || f->type == W_AUDIO_STOP)) {
+        reply(false, f->type, f->sid, f->len == 4 ? token : 0);
+        goto done;
+    }
+#endif
     bool ok = false;
     switch (f->type) {
 #ifndef CONFIG_ROBBY_RFCOMM_LAB

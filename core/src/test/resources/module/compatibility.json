@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "features": [
+    {"id": "incoming_bridge", "nameRu": "Мост входящих звонков", "minFirmware": "0.0.0"},
+    {"id": "firmware_update", "nameRu": "Обновление прошивки из Robby", "minFirmware": "0.2.0-rc1"}
+  ]
+}

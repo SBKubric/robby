@@ -18,7 +18,8 @@ int main(void)
         memset(key,0xff,sizeof key);
         body[5]=flag;
         unsigned w=setup_read(body,38,key);
-        assert(w==(flag>=6 && flag<=12 ? flag : 0));
+        unsigned low = flag & 0x7f;
+        assert(w==(!low ? 6 : low>=6 && low<=12 ? low : 0));
         if (w) assert(!memcmp(key,vector+10,32));
         else for (unsigned i=0;i<32;++i) assert(key[i]==0xff);
     }

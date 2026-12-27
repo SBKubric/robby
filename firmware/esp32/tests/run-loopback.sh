@@ -9,10 +9,11 @@ if [ ! -f "$crypto" ]; then sh tests/run-host.sh; fi
     tests/loopback_client.c main/channel.c main/rec.c main/wire.c main/setup.c main/ulaw.c main/pcm.c \
     "$crypto" -o build-host/loopback_client
 client="$PWD/build-host/loopback_client"
+sh tests/run-radio.sh --build-only tests/ota_loopback_client.c build-host/ota_loopback_client
 if [ "${1:-}" = --build-only ]; then printf '%s\n' "$client"; exit 0; fi
 
 # Resolve the compiler from the local cache only. Callers may override both jars
-# and JAVA_HOME; the transported :core module sources themselves need only stdlib.
+# (with KOTLIN_LIBS: coroutines and serialization cores) and JAVA_HOME.
 if [ -z "${KOTLIN_COMPILER_CP:-}" ]; then
     cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
     jar() {
@@ -24,20 +25,34 @@ if [ -z "${KOTLIN_COMPILER_CP:-}" ]; then
         return 1
     }
     k=org.jetbrains.kotlin
-    v=2.2.10
+    v=2.4.21 # As in gradle/libs.versions.toml, like the two libraries below.
     KOTLIN_STDLIB=$(jar "$k" kotlin-stdlib "$v")
     KOTLIN_COMPILER_CP=$(jar "$k" kotlin-compiler-embeddable "$v")
-    for artifact in kotlin-script-runtime kotlin-daemon-embeddable; do
+    for artifact in kotlin-script-runtime kotlin-daemon-embeddable kotlin-build-tools-api; do
         KOTLIN_COMPILER_CP="$KOTLIN_COMPILER_CP:$(jar "$k" "$artifact" "$v")"
     done
     KOTLIN_COMPILER_CP="$KOTLIN_COMPILER_CP:$KOTLIN_STDLIB:$(jar "$k" kotlin-reflect 1.6.10)"
     KOTLIN_COMPILER_CP="$KOTLIN_COMPILER_CP:$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm 1.8.0)"
     KOTLIN_COMPILER_CP="$KOTLIN_COMPILER_CP:$(jar org.jetbrains annotations 13.0)"
+    # For the activity log's own types, which the update's entries come from, and for the link.
+    KOTLIN_LIBS="$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm 1.11.0)"
+    KOTLIN_LIBS="$KOTLIN_LIBS:$(jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm 1.13.0)"
 fi
 : "${KOTLIN_STDLIB:?Set KOTLIN_STDLIB to the Kotlin standard library JAR}"
 java=${JAVA_HOME:+$JAVA_HOME/bin/}java
-core=../../core/src/main/kotlin/com/sbkubric/robby/core/module
+core=../../core/src/main/kotlin/com/sbkubric/robby/core
+link=../../app/src/main/kotlin/com/sbkubric/robby/applets/module
+libs="$KOTLIN_STDLIB:${KOTLIN_LIBS:?Set KOTLIN_LIBS to the coroutines and serialization core JARs}"
 "$java" -cp "$KOTLIN_COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-    -Werror -no-stdlib -no-reflect -classpath "$KOTLIN_STDLIB" \
-    "$core"/*.kt tests/Loopback.kt -d build-host/loopback.jar
-exec "$java" -cp "build-host/loopback.jar:$KOTLIN_STDLIB" LoopbackKt "$client" "$@"
+    -Werror -no-stdlib -no-reflect -classpath "$libs" \
+    "$core"/module/*.kt "$core"/module/update/*.kt "$core/log/ActivityLog.kt" "$core/applet/Applet.kt" "$core/applet/ParamValues.kt" \
+    "$core/bridge/CallBridge.kt" "$core/bridge/BridgeAudioCounters.kt" \
+    "$link/ModuleLink.kt" "$link/ModuleCalls.kt" "$link/ModuleAudio.kt" "$link/ModuleClosure.kt" "$link/ChannelLife.kt" \
+    tests/Loopback.kt tests/FirmwareLoopback.kt tests/FirmwareLinkLoopback.kt -d build-host/loopback.jar
+run() { "$java" -cp "build-host/loopback.jar:$libs" "$@"; }
+# `ota [case…]`: only the firmware update. ROBBY_OTA_ASSETS: assets/module of an APK, to transfer its image instead of a synthetic one.
+if [ "${1:-}" != ota ]; then
+    run LoopbackKt "$client" "$@"
+    [ "$#" -eq 0 ] || exit 0
+else shift; fi
+run FirmwareLoopbackKt "$PWD/build-host/ota_loopback_client" "$@"

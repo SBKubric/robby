@@ -145,11 +145,15 @@ internal class ContractModule(private val input: InputStream, private val output
 
     // --- Opening -----------------------------------------------------------------------------------------------------
 
-    fun takeSetup(flags: Int = 0) {
+    fun takeSetup(flags: Int = 0) = assertEquals(flags, anySetup())
+
+    /** The flags of SETUP, whatever they are. */
+    fun anySetup(): Int {
         val setup = assertNotNull(next())
         assertEquals(0x01, setup.type)
-        assertEquals("5242593202" + "%02x".format(flags), setup.body.copyOf(6).toHexString())
+        assertEquals("5242593202", setup.body.copyOf(5).toHexString())
         key = setup.body.copyOfRange(6, 38)
+        return setup.body[5].toInt() and 0xff
     }
 
     fun line(text: String) = record(0x02, text.toByteArray(Charsets.US_ASCII))
@@ -286,6 +290,7 @@ internal class ContractModule(private val input: InputStream, private val output
         private val CODES = mapOf(
             "hfp" to 1, "call" to 2, "ack" to 3, "error" to 4, "answer" to 5, "hangup" to 6,
             "audio_start" to 7, "audio_stop" to 8, "ping" to 9, "check" to 10,
+            "fw_query" to 11, "fw_info" to 12, "fw_begin" to 13, "fw_data" to 14, "fw_end" to 15, "fw_status" to 16,
         )
 
         /** ITU-T G.711 µ-law by its table of segments: value `(2m + 33)·2^e − 33` on the 14-bit scale. */

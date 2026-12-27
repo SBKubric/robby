@@ -29,6 +29,7 @@ RTP_PORT_MIN=${RTP_PORT_MIN:-40000}
 RTP_PORT_MAX=${RTP_PORT_MAX:-40199}
 LOG_LEVEL=${FLEXISIP_LOG_LEVEL:-message}
 SIP_TCP_DIAG=${SIP_TCP_DIAG:-0}
+STUN_ENABLED=${STUN_ENABLED:-true}
 MEDIARELAY_PREVENT_LOOPS=${MEDIARELAY_PREVENT_LOOPS:-true}
 MAX_CONTACTS_PER_ACCOUNT=${MAX_CONTACTS_PER_ACCOUNT:-5}
 MEDIARELAY_MAX_CALLS=${MEDIARELAY_MAX_CALLS:-8}
@@ -41,6 +42,7 @@ case "$RTP_PORT_MIN$RTP_PORT_MAX" in *[!0-9]*) die "RTP_PORT_MIN/RTP_PORT_MAX mu
 echo "$BIND_ADDRESS" | grep -Eq '^[0-9.]+$' || die "BIND_ADDRESS must be an IPv4 address"
 case "$LOG_LEVEL" in debug|message|warning|error) ;; *) die "FLEXISIP_LOG_LEVEL must be debug|message|warning|error";; esac
 case "$MEDIARELAY_PREVENT_LOOPS" in true|false) ;; *) die "MEDIARELAY_PREVENT_LOOPS must be true|false";; esac
+case "$STUN_ENABLED" in true|false) ;; *) die "STUN_ENABLED must be true|false";; esac
 case "$MAX_CONTACTS_PER_ACCOUNT" in ''|*[!0-9]*) die "MAX_CONTACTS_PER_ACCOUNT must be a number";; esac
 [ "$MAX_CONTACTS_PER_ACCOUNT" -ge 1 ] && [ "$MAX_CONTACTS_PER_ACCOUNT" -le 50 ] || die "MAX_CONTACTS_PER_ACCOUNT must be 1-50"
 case "$MEDIARELAY_MAX_CALLS" in ''|*[!0-9]*) die "MEDIARELAY_MAX_CALLS must be a number";; esac
@@ -75,6 +77,7 @@ render() { # template -> stdout
       -e "s/@SIP_DOMAIN_REGEX@/$SIP_DOMAIN_REGEX/g" \
       -e "s/@BIND_ADDRESS@/$BIND_ADDRESS/g" \
       -e "s/@EXTRA_TRANSPORTS@/$EXTRA_TRANSPORTS/g" \
+      -e "s/@STUN_ENABLED@/$STUN_ENABLED/g" \
       -e "s/@RTP_PORT_MIN@/$RTP_PORT_MIN/g" \
       -e "s/@RTP_PORT_MAX@/$RTP_PORT_MAX/g" \
       -e "s/@LOG_LEVEL@/$LOG_LEVEL/g" \
@@ -141,7 +144,7 @@ chgrp flexisip "$TLS/key.pem" "$TLS/cert.pem"
 chmod 0640 "$TLS/key.pem"
 chmod 0644 "$TLS/cert.pem"
 
-log "domain $SIP_DOMAIN, TLS on $BIND_ADDRESS:5061, STUN on 3478/udp, media relay ports $RTP_PORT_MIN-$RTP_PORT_MAX/udp"
+log "domain $SIP_DOMAIN, TLS on $BIND_ADDRESS:5061, built-in STUN: $STUN_ENABLED, media relay ports $RTP_PORT_MIN-$RTP_PORT_MAX/udp"
 log "limits: $MAX_CONTACTS_PER_ACCOUNT devices per account, $MEDIARELAY_MAX_CALLS relayed calls"
 log "phone-number calls -> B2BUA at $B2BUA_IP:6067 (internal transport $B2BUA_PROXY_IP:5070/tcp, trusted host $B2BUA_IP)"
 # shellcheck disable=SC2086  # FLEXISIP_EXTRA_ARGS is a list of options

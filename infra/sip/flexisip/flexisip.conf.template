@@ -27,7 +27,7 @@ idle-timeout=3600
 
 # STUN for the clients' ICE (UDP 3478), so nothing depends on stun.linphone.org.
 [stun-server]
-enabled=true
+enabled=@STUN_ENABLED@
 bind-address=@BIND_ADDRESS@
 port=3478
 

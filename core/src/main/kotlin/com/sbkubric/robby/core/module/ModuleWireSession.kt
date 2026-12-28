@@ -27,11 +27,16 @@ enum class ModuleControlType(internal val code: Byte, internal val wireName: Str
     FW_BEGIN(13, "fw_begin", true),
     FW_DATA(14, "fw_data", true),
     FW_END(15, "fw_end", true),
-    FW_STATUS(16, "fw_status", false);
+    FW_STATUS(16, "fw_status", false),
+    // Only on such a channel as well, and only after `fw_info`: see [DialWire].
+    DIAL(17, "dial", true),
+    DIAL_CANCEL(18, "dial_cancel", true),
+    DIAL_STATE(19, "dial_state", false);
 
     internal fun allowedFrom(server: Boolean): Boolean = serverSends == null || serverSends == server
 
-    internal val firmware: Boolean get() = this >= FW_QUERY
+    internal val firmware: Boolean get() = this in FW_QUERY..FW_STATUS
+    internal val dialling: Boolean get() = this in DIAL..DIAL_STATE
 
     internal fun validPayload(sessionId: Long, payload: ByteArray): Boolean = when (this) {
         ANSWER, HANGUP -> sessionId > 0
@@ -45,6 +50,9 @@ enum class ModuleControlType(internal val code: Byte, internal val wireName: Str
         FW_DATA -> sessionId == 0L && payload.size in 9..8 + FirmwareWire.BLOCK_BYTES
         FW_END -> sessionId == 0L && payload.size == 4
         FW_STATUS -> sessionId == 0L && payload.size == 10
+        DIAL -> DialWire.outgoing(sessionId) && DialWire.canonical(payload.toString(Charsets.ISO_8859_1))
+        DIAL_CANCEL -> DialWire.outgoing(sessionId) && payload.isEmpty()
+        DIAL_STATE -> DialWire.outgoing(sessionId) && DialWire.state(payload) != null
         else -> true
     }
 }
@@ -97,7 +105,7 @@ class ModuleWireSession internal constructor(private val keys: WireKeys, private
     private val audioReceive = WireSequence()
     private var closed = false
 
-    /** Whether this channel knows the `fw_*` records. Set it before the first of them; otherwise they are unknown types. */
+    /** Whether this channel knows the `fw_*` and `dial*` records. Set it before the first of them; otherwise they are unknown types. */
     @Volatile var firmware = false
 
     /** Returns one complete line, including LF. Session ID 0 is reserved for link-level use. */
@@ -217,7 +225,7 @@ class ModuleWireSession internal constructor(private val keys: WireKeys, private
         keys.clear()
     }
 
-    private fun knows(type: ModuleControlType) = firmware || !type.firmware
+    private fun knows(type: ModuleControlType) = firmware || !type.firmware && !type.dialling
 
     private fun requireOpen() {
         if (closed) throw ModuleWireException(Reason.CLOSED)

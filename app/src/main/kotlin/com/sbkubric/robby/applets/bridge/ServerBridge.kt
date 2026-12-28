@@ -11,16 +11,22 @@ import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applets.BuiltInApplets
 import com.sbkubric.robby.core.applets.ExternalModuleApplet
 import com.sbkubric.robby.core.applets.LiveCall
+import com.sbkubric.robby.core.applets.SipApplet
 import com.sbkubric.robby.core.bridge.BridgeAudioCounters
 import com.sbkubric.robby.core.bridge.BridgeSession
 import com.sbkubric.robby.core.bridge.CallBridge.Effect
 import com.sbkubric.robby.core.bridge.CallBridge.Event
 import com.sbkubric.robby.core.bridge.CallBridge.SipDialog
+import com.sbkubric.robby.core.bridge.LiveSip
+import com.sbkubric.robby.core.bridge.ReverseSession.Target
 import com.sbkubric.robby.core.bridge.SipDirectory
+import com.sbkubric.robby.core.bridge.SipEnd
 import com.sbkubric.robby.core.engine.Event as TriggerEvent
 import com.sbkubric.robby.core.engine.LiveStart
 import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.log.RunStatus
+import com.sbkubric.robby.core.module.DialWire
+import com.sbkubric.robby.core.module.update.FirmwareUpdate
 import com.sbkubric.robby.core.module.update.FirmwareUpdate.Turn
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -54,19 +60,41 @@ internal class ServerBridge private constructor(
     private val windowRefused: () -> Unit,
     tuning: ModuleTuning,
     private val firmware: ModuleFirmware,
+    handleSipEvent: suspend (TriggerEvent) -> List<Run>,
+    record: suspend (Run) -> Run,
     trust: File,
 ) : RunningBridge, ModuleAdapter.Listener, SipAdapter.Listener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val events = Channel<() -> Unit>(Channel.UNLIMITED)
-    private val sip = SipAdapter.pjsua2(SipConfig(trust, config.sipPassword), this)
+    private val directory = SipDirectory(config.accounts)
+    private val sip = SipAdapter.pjsua2(SipConfig(trust, config.sipPassword), this, directory, config.dialRules, { !closed && configured() }, record)
     private val updates = BridgeUpdates(firmware.updates, firmware.view, configured)
     private val module = ModuleAdapter(context, config.address, this, tuning, firmware)
     private val moduleLeg = ModuleLeg(module::dispatch, { module.isReady }, { module.problem })
     private val lastPhoneIdle = AtomicLong(Long.MIN_VALUE)
     private val session = BridgeSession(
-        SipDirectory(config.accounts), config.timeoutSeconds * 1_000L, SystemClock::elapsedRealtime,
+        directory, config.timeoutSeconds * 1_000L, SystemClock::elapsedRealtime,
         { !closed && configured() && isCurrent(it) }, { sip.isRegistered }, sip::isUsable, { module.isReady }, ::bind, module::release,
         sip::dispatch, moduleLeg::send, ::schedule, { finish(moduleLeg.describe(it)) },
+    )
+    private val reverse = ServerBridgeReverse(
+        scope, events,
+        object : ReverseModule {
+            override val ready get() = module.isReady
+            override fun quiet() = module.quiet()
+            override fun bind() = module.bindOutgoing()
+            override fun release(target: Target) = module.release(target)
+            override fun dispatch(channel: Long, effect: Effect) = module.dispatch(effect, channel)
+            override fun holdsBack(channel: Long, deadline: Long) = module.holdsBack(channel, deadline)
+        },
+        object : ReverseSip {
+            override fun reply(dialog: SipDialog, sid: Long?, status: Int) = sip.replyIncoming(dialog, sid, status)
+            override fun close(dialog: SipDialog) { sip.closeIncoming(dialog) }
+            override fun isLive(dialog: SipDialog) = sip.isIncomingLive(dialog)
+            override fun dispatch(effect: Effect) = sip.dispatch(effect)
+        },
+        firmware.updates, ReverseRights(directory::canCallViaSim, config.dialRules::normalize, config.dialRules::allows),
+        { !closed && configured() }, firmware.calm, SystemClock::elapsedRealtime, handleSipEvent, record, complete,
     )
     private var pending: Run? = null
     private var holder = 0L // The last run that has asked for the line.
@@ -91,6 +119,7 @@ internal class ServerBridge private constructor(
                     event()
                 } catch (_: Exception) {
                     session.cancel()
+                    reverse.session.cancel()
                     publish(CallStatus(problem = "Ошибка обработки звонка."))
                 }
             }
@@ -108,6 +137,11 @@ internal class ServerBridge private constructor(
 
     @Synchronized
     override fun tryStart(event: TriggerEvent, run: Run): LiveStart {
+        event.liveSip?.let { return reverse.session.tryStart(it, run) }
+        if (!closed && configured() && firmware.updates.missedByReverse()) {
+            complete(notServed(run, FirmwareUpdate.REVERSED))
+            return LiveStart.Accepted
+        }
         val call = event.liveCall ?: return LiveStart.Rejected("Нет входящего звонка.")
         if (closed || !configured() || !isCurrent(call) || call.id <= newestCall) return LiveStart.Rejected("Звонок устарел.")
         newestCall = call.id
@@ -175,6 +209,11 @@ internal class ServerBridge private constructor(
 
     @Synchronized
     override fun cancel(scenarioId: String?) {
+        cancelIncoming(scenarioId)
+        reverse.session.cancel(scenarioId)
+    }
+
+    private fun cancelIncoming(scenarioId: String?) {
         pending?.takeIf { scenarioId == null || scenarioId == it.scenarioId }?.let {
             pending = null
             finish(it.copy(status = RunStatus.CANCELLED, message = "Мост отменён."))
@@ -196,44 +235,68 @@ internal class ServerBridge private constructor(
             synchronized(this) {
                 if (concerned()) {
                     refusePending()
-                    cancel(null)
+                    cancelIncoming(null)
                 }
             }
             if (!closed) publish(callStatus(sip.isRegistered, module.isReady, module.problem, firmware.view.value))
         }
     }
 
-    override fun onReady(ready: Boolean, channel: Long) = readiness { !ready && moduleLeg.concerns(channel) }
+    override fun onReady(ready: Boolean, channel: Long) {
+        if (!ready) reverse.onLost(channel)
+        readiness { !ready && moduleLeg.concerns(channel) }
+    }
     override fun onWindowRefused() = windowRefused()
     override fun onRegistrationChanged(registered: Boolean) = readiness { !registered }
     override fun onEvent(event: Event) { events.trySend { session.onEvent(event) } }
+    override fun onEvent(event: Event, channel: Long) = if (DialWire.outgoing(event.callId)) reverse.onEvent(channel, event) else onEvent(event)
     override fun onMediaReady(callId: Long, dialog: SipDialog, ready: Boolean) {
-        events.trySend { session.sipMedia(callId, dialog, ready) }
+        events.trySend { if (DialWire.outgoing(callId)) reverse.session.sipMedia(callId, dialog, ready) else session.sipMedia(callId, dialog, ready) }
     }
     override fun onMediaReady(callId: Long, ready: Boolean) { events.trySend { session.moduleMedia(callId, ready) } }
+    override fun onMediaReady(callId: Long, ready: Boolean, channel: Long) =
+        if (DialWire.outgoing(callId)) reverse.onMediaReady(Target(channel, callId), ready) else onMediaReady(callId, ready)
     override fun onAudioStarted(callId: Long, dialog: SipDialog, started: Boolean) {
-        events.trySend { session.sipStarted(callId, dialog, started) }
+        events.trySend { if (DialWire.outgoing(callId)) reverse.session.sipStarted(callId, dialog, started) else session.sipStarted(callId, dialog, started) }
     }
     override fun onAudioStarted(callId: Long, started: Boolean) { events.trySend { session.moduleStarted(callId, started) } }
+    override fun onAudioStarted(callId: Long, started: Boolean, channel: Long) =
+        if (DialWire.outgoing(callId)) reverse.onAudioStarted(Target(channel, callId), started) else onAudioStarted(callId, started)
+    override fun onIncoming(offer: LiveSip) = reverse.onIncoming(offer)
+    override fun onIncomingEnded(dialog: SipDialog, reason: SipEnd, atMs: Long) = reverse.onEnded(dialog, reason, atMs)
+    override fun onIncomingReply(dialog: SipDialog, status: Int, sent: Boolean, atMs: Long) = reverse.onReply(dialog, status, sent, atMs)
     override fun mayAnswer(callId: Long) = !closed && configured() && session.mayAnswer(callId)
     override fun mayUpdate() = updates.mayBegin()
+    override fun mayDial(callId: Long, channel: Long) = reverse.session.mayDial(Target(channel, callId))
 
-    override fun onPcm(callId: Long, slot: Long, pcm: ByteArray) {
-        if (!closed && configured()) session.audioDialog(callId)?.let { sip.offerPcm(callId, it, slot, pcm) }
+    override fun onPcm(callId: Long, slot: Long, pcm: ByteArray) = offerPcm(callId, session.audioDialog(callId), slot, pcm)
+    override fun onPcm(callId: Long, slot: Long, pcm: ByteArray, channel: Long) =
+        if (DialWire.outgoing(callId)) offerPcm(callId, reverse.session.audioDialog(Target(channel, callId)), slot, pcm) else onPcm(callId, slot, pcm)
+
+    private fun offerPcm(callId: Long, dialog: SipDialog?, slot: Long, pcm: ByteArray) {
+        if (dialog != null && !closed && configured()) sip.offerPcm(callId, dialog, slot, pcm)
     }
 
-    override fun pollPcm(callId: Long): ByteArray? =
-        if (closed || !configured()) null else session.audioDialog(callId)?.let { sip.pollPcm(callId, it) }
+    override fun pollPcm(callId: Long): ByteArray? = pollPcm(callId, session.audioDialog(callId))
+    override fun pollPcm(callId: Long, channel: Long): ByteArray? =
+        if (DialWire.outgoing(callId)) pollPcm(callId, reverse.session.audioDialog(Target(channel, callId))) else pollPcm(callId)
+
+    private fun pollPcm(callId: Long, dialog: SipDialog?): ByteArray? =
+        if (dialog == null || closed || !configured()) null else sip.pollPcm(callId, dialog)
 
     override fun audioCounters(callId: Long): BridgeAudioCounters? = session.audioCounters(callId)
 
     override fun serve() = updates.start()
-    override fun retire() = updates.retire()
+    override fun retire() {
+        updates.retire()
+        reverse.limitLease()
+    }
 
     override suspend fun close() {
         closed = true
         retire()
         try {
+            reverse.retire()
             drainGsmOnShutdown(session, { cancel(null) }, {
                 module.awaitGsmDrain()
                 events.awaitHandled() // The log is still to hear the verdict.
@@ -259,17 +322,18 @@ internal class ServerBridge private constructor(
     override val released: StateFlow<Boolean> get() = module.released
 
     companion object {
-        val catalog = AppletCatalog(BuiltInApplets.catalog.applets + ExternalModuleApplet.applet)
+        val catalog = AppletCatalog(BuiltInApplets.catalog.applets + ExternalModuleApplet.applet + SipApplet.applet)
 
         suspend fun open(
             context: Context, config: CallSettings, configured: () -> Boolean, isCurrent: (LiveCall) -> Boolean,
-            publish: (CallStatus) -> Unit, windowRefused: () -> Unit, tuning: ModuleTuning, firmware: ModuleFirmware, complete: (Run) -> Unit,
+            publish: (CallStatus) -> Unit, windowRefused: () -> Unit, tuning: ModuleTuning, firmware: ModuleFirmware,
+            handleSipEvent: suspend (TriggerEvent) -> List<Run>, record: suspend (Run) -> Run, complete: (Run) -> Unit,
         ): ServerBridge {
             val trust = withContext(Dispatchers.IO) {
                 firmware.prepare()
                 trustFile(context.noBackupFilesDir)
             }
-            val pair = ServerBridge(context, config, configured, isCurrent, publish, complete, windowRefused, tuning, firmware, trust)
+            val pair = ServerBridge(context, config, configured, isCurrent, publish, complete, windowRefused, tuning, firmware, handleSipEvent, record, trust)
             try {
                 pair.start()
                 return pair

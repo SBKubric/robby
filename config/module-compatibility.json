@@ -10,6 +10,11 @@
       "id": "firmware_update",
       "nameRu": "Обновление прошивки из Robby",
       "minFirmware": "0.2.0-rc1"
+    },
+    {
+      "id": "reverse_bridge",
+      "nameRu": "Обратный мост",
+      "minFirmware": "0.2.0-rc1"
     }
   ]
 }

@@ -3,16 +3,25 @@ package com.sbkubric.robby.core.engine
 import com.sbkubric.robby.core.applet.BatteryState
 import com.sbkubric.robby.core.applet.CallState
 import com.sbkubric.robby.core.applets.LiveCall
+import com.sbkubric.robby.core.bridge.LiveSip
 import java.time.Duration
 import java.time.Instant
 
-/** Something a trigger reported. [liveCall] stays in this process, never in the variables or a run. */
+/**
+ * Something a trigger reported. [liveCall] and [liveSip] stay in this process, never in the variables or a run:
+ * they name the very call a live action may act on.
+ */
 data class Event(
     val triggerId: String,
     val values: Map<String, String>,
     val time: Instant,
     val liveCall: LiveCall? = null,
-)
+    /** The incoming SIP dialog of a `sip.incoming` event, for the reverse bridge. */
+    val liveSip: LiveSip? = null,
+) {
+    /** The values are numbers, logins and texts of messages: only their names are printed, and nothing of the call. */
+    override fun toString(): String = "Event($triggerId, values=${values.keys})"
+}
 
 /** Port: performs one applet action (e.g. `telegram.send`) with its params already rendered. */
 fun interface ActionPerformer {

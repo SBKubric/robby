@@ -18,7 +18,7 @@ build_radio() {
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
         -I main -I "$include" -I "$mbed/include" \
         -isystem "$idf/bt/host/bluedroid/api/include/api" -isystem "$idf/esp_common/include" \
-        "$@" "$test" main/policy.c main/setup.c main/pcm.c main/wire.c main/channel.c main/rec.c main/ulaw.c main/firmware_update.c \
+        "$@" "$test" main/policy.c main/setup.c main/pcm.c main/wire.c main/channel.c main/rec.c main/ulaw.c main/firmware_update.c main/reverse_call.c \
         build-host/mbedtls/library/libmbedcrypto.a -o "$out"
 }
 if [ "${1:-}" = --build-only ]; then # Another test over the same fakes: its source and the program to build.

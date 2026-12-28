@@ -6,6 +6,8 @@ import com.sbkubric.robby.applets.module.ModuleClosure
 import com.sbkubric.robby.core.applet.CallState
 import com.sbkubric.robby.core.applets.CallWatch
 import com.sbkubric.robby.core.applets.CallWatchStore
+import com.sbkubric.robby.core.bridge.CallBridge.SipDialog
+import com.sbkubric.robby.core.bridge.LiveSip
 import com.sbkubric.robby.core.engine.Event
 import com.sbkubric.robby.core.engine.LiveStart
 import com.sbkubric.robby.core.log.Run
@@ -53,6 +55,14 @@ class CallRuntimeTest {
         }
         override fun cancel(scenarioId: String?) { changes.trySend("cancel:$scenarioId") }
         override suspend fun close() { changes.trySend("closed"); stopped.complete(Unit) }
+    }
+
+    @Test
+    fun `a call from the phone without a bridge is refused in the words of its row`() {
+        val offer = LiveSip(SipDialog("anna", "rx:1"), 1, "anna", "+70000000001")
+        val start = CallRuntime(CoroutineScope(Dispatchers.Default), settings, status) { _, _ -> connection }
+            .tryStart(Event("sip.incoming", emptyMap(), Instant.EPOCH, liveSip = offer), run)
+        assertEquals("Обратный мост: anna → не указан; 0 с. Мост выключен или не настроен.", assertIs<LiveStart.Rejected>(start).reason)
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.sbkubric.robby.applets
 import android.content.BroadcastReceiver
 import com.sbkubric.robby.AppContainer
 import com.sbkubric.robby.core.engine.Event
+import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.log.RunStatus
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,10 +26,17 @@ fun BroadcastReceiver.handleEvents(container: AppContainer, prepare: suspend () 
     }
 }
 
-/** Records the runs of the [events], in order, and wakes delivery if any are to be performed. */
-suspend fun AppContainer.runEvents(events: List<Event>) {
-    val runs = events.flatMap { handleEvent(it) }
-    if (runs.any { it.status == RunStatus.PENDING }) delivery.kick()
+/**
+ * Records the runs of the [events], in order, and wakes delivery if any are to be performed. Returns the runs,
+ * for a source that owns a live action (the incoming SIP call of the reverse bridge).
+ */
+suspend fun AppContainer.runEvents(events: List<Event>): List<Run> = runEvents(events, handleEvent::invoke) { delivery.kick() }
+
+/** [handle] records the runs of one event; [wake] wakes delivery, which sleeps until somebody does. */
+internal suspend fun runEvents(events: List<Event>, handle: suspend (Event) -> List<Run>, wake: () -> Unit): List<Run> {
+    val runs = events.flatMap { handle(it) }
+    if (runs.any { it.status == RunStatus.PENDING }) wake()
+    return runs
 }
 
 private val BROADCAST_LIMIT = 9.seconds

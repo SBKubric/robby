@@ -51,6 +51,12 @@ class EditorViewModel(
         }
     }
 
+    /** Fills a new form that the owner has not touched with a ready scenario. Nothing is saved by it. */
+    fun fill(suggestion: ScenarioDraft) {
+        val filled = draft.filledWith(suggestion, isNew)
+        if (filled != draft) update { filled }
+    }
+
     fun setName(name: String) = update { copy(name = name) }
 
     fun pickTrigger(spec: TriggerSpec) = update { copy(trigger = Trigger(spec.id, spec.params.defaults())) }

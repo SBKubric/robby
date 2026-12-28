@@ -107,7 +107,8 @@ OK_STUB(esp_bt_gap_pin_reply, (esp_bd_addr_t address, bool accept, uint8_t len, 
 OK_STUB(esp_hf_client_register_callback, (esp_hf_client_cb_t cb))
 OK_STUB(esp_hf_client_register_audio_data_callback, (esp_hf_client_audio_data_cb_t cb))
 OK_STUB(esp_hf_client_init, (void))
-OK_STUB(esp_hf_client_connect, (esp_bd_addr_t address))
+static unsigned rev_connects;
+esp_err_t esp_hf_client_connect(esp_bd_addr_t p) { (void)p; ++rev_connects; return ESP_OK; }
 OK_STUB(esp_hf_client_connect_audio, (esp_bd_addr_t address))
 esp_err_t esp_hf_client_disconnect(esp_bd_addr_t address) { ++hfp_disconnects; return ESP_OK; }
 esp_err_t esp_spp_disconnect(uint32_t handle) { assert(!in_btc && handle); ++spp_disconnects; return ESP_OK; }
@@ -129,7 +130,13 @@ void esp_hf_client_audio_buff_free(esp_hf_audio_buff_t *buf) { assert(!in_critic
 esp_err_t esp_hf_client_query_current_calls(void) { ++queries; return ESP_OK; }
 esp_err_t esp_hf_client_answer_call(void) { ++answers; return ESP_OK; }
 esp_err_t esp_hf_client_reject_call(void) { ++hangups; return ESP_OK; }
-esp_err_t esp_bt_gap_get_bond_device_list(int *count, esp_bd_addr_t *devices) { *count = 0; return ESP_OK; }
+static bool rev_bond;
+esp_err_t esp_bt_gap_get_bond_device_list(int *count, esp_bd_addr_t *devices)
+{
+    *count=rev_bond && *count>0 ? 1 : 0;
+    if (*count) memset(devices[0],0,sizeof devices[0]);
+    return ESP_OK;
+}
 esp_err_t esp_spp_register_callback(esp_spp_cb_t cb) { spp_callback = cb; return ESP_OK; }
 esp_err_t esp_spp_enhanced_init(const esp_spp_cfg_t *cfg) { spp_mode = cfg->mode; return ESP_OK; }
 esp_err_t esp_spp_start_srv(esp_spp_sec_t sec, esp_spp_role_t role, uint8_t scn, const char *name)
@@ -861,6 +868,7 @@ static void transport_audio_start(void)
 }
 
 #include "radio_ota_cases.h"
+#include "radio_reverse_cases.h"
 
 int main(int argc, char **argv)
 {
@@ -892,6 +900,16 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "ack-arrival")) ack_from_btc_time();
     if (argc == 1 || !strcmp(argv[1], "audio-start")) transport_audio_start();
     if (argc == 1 || !strcmp(argv[1], "ota")) ota_radio_cases();
+    if (argc == 1 || !strcmp(argv[1], "reverse")) radio_reverse_cases();
+    if (argc == 1 || !strcmp(argv[1], "reverse-sco-alerting")) reverse_sco_and_alerting();
+    if (argc == 1 || !strcmp(argv[1], "reverse-forget")) reverse_forget_repair();
+    if (argc == 1 || !strcmp(argv[1], "reverse-spp-loss")) reverse_spp_loss();
+    if (argc == 1 || !strcmp(argv[1], "reverse-new-slc")) reverse_new_slc();
+    if (argc == 1 || !strcmp(argv[1], "reverse-refused")) reverse_refused_replay_overflow_ring();
+    if (argc == 1 || !strcmp(argv[1], "reverse-answer-order")) reverse_answer_order();
+    if (argc == 1 || !strcmp(argv[1], "reverse-answer-gap")) reverse_answer_gap();
+    if (argc == 1 || !strcmp(argv[1], "reverse-answer-foreign")) reverse_answer_foreign();
+    if (argc == 1 || !strcmp(argv[1], "reverse-answer-veto")) reverse_answer_veto();
     if (argc == 1 || !strcmp(argv[1], "ata")) {
         answer_indicator_gap();
         answer_does_not_adopt_an_ambiguous_call();

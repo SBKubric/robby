@@ -1,6 +1,7 @@
 package com.sbkubric.robby.applets.bridge
 
 import com.sbkubric.robby.applets.module.ModuleClosure
+import com.sbkubric.robby.core.bridge.DialRules
 import com.sbkubric.robby.core.bridge.SipAccount
 import com.sbkubric.robby.core.bridge.SipDirectory
 import com.sbkubric.robby.core.log.Run
@@ -8,13 +9,20 @@ import com.sbkubric.robby.core.log.RunStatus
 import com.sbkubric.robby.core.module.update.FirmwareUpdate
 import java.time.Instant
 
-/** Device-local settings; never put this object into logs, backups or a saved UI state. */
+/**
+ * Device-local settings; never put this object into logs, backups or a saved UI state.
+ *
+ * One object is one revision: the bridge that was opened with it works for as long as it is the very object in force.
+ * [accounts] are the SIP directory, with who may call through the server phone's SIM ([SipAccount.canCallViaSim]);
+ * [dialRules] say which numbers such a call may dial. Neither is exported with the scenarios.
+ */
 data class CallSettings(
     val enabled: Boolean = false,
     val address: String = "",
     val sipPassword: String = "",
     val accounts: List<SipAccount> = emptyList(),
     val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+    val dialRules: DialRules = DialRules(),
 ) {
     override fun toString(): String = "CallSettings(redacted)"
 
@@ -23,7 +31,7 @@ data class CallSettings(
         (enabled || address.isNotEmpty()) && !ADDRESS.matches(address) -> Issue.ADDRESS
         (enabled && sipPassword.isBlank()) || !sipPassword.fitsUtf8(1024) -> Issue.SIP_PASSWORD
         (enabled && accounts.isEmpty()) || accounts.size > MAX_ACCOUNTS || accounts.any {
-            it.login == "robby" || it.canCallViaSim || !it.name.fitsUtf8(128)
+            SipDirectory.isReserved(it.login) || !it.name.fitsUtf8(128)
         } || accounts.map { it.login }.toSet().size != accounts.size -> Issue.ACCOUNTS
         else -> null
     }
@@ -41,6 +49,44 @@ data class CallSettings(
         val TIMEOUT_RANGE = 1..Int.MAX_VALUE
     }
 }
+
+/**
+ * What the owner is shown for a number typed in the settings or in a scenario: what would be dialled, and whether
+ * the rules allow it. The number is for the screen only: it is not printed.
+ */
+internal sealed interface DialPreview {
+    data object Empty : DialPreview
+    data object NotANumber : DialPreview
+    data class Allowed(val number: String) : DialPreview {
+        override fun toString(): String = "Allowed(redacted)"
+    }
+    data class Denied(val number: String) : DialPreview {
+        override fun toString(): String = "Denied(redacted)"
+    }
+}
+
+internal fun DialRules.preview(input: String): DialPreview {
+    if (input.isBlank()) return DialPreview.Empty
+    val number = normalize(input) ?: return DialPreview.NotANumber
+    return if (allows(number)) DialPreview.Allowed(number) else DialPreview.Denied(number)
+}
+
+/**
+ * The rules with the number that [input] stands for listed among the allowed or the denied ones, and not among
+ * the others. `null` if it is not a number that can be listed, is listed there already, or the lists are full.
+ */
+internal fun DialRules.listing(input: String, allow: Boolean): DialRules? {
+    val number = normalize(input)?.takeIf { DialRules.isDialable(it) } ?: return null
+    if (number in if (allow) allowExact else denyExact) return null
+    val allowed = if (allow) allowExact + number else allowExact - number
+    val denied = if (allow) denyExact - number else denyExact + number
+    if (allowed.size + denied.size > DialRules.MAX_EXACT) return null
+    return DialRules(domesticDefault, allowed, denied)
+}
+
+/** The rules without the exact number [canonical] in either list. */
+internal fun DialRules.unlisting(canonical: String): DialRules =
+    DialRules(domesticDefault, allowExact - canonical, denyExact - canonical)
 
 data class CallStatus(
     val sipReady: Boolean = false,
@@ -77,7 +123,7 @@ internal fun windowWarning(time: Instant) = Run(
 
 /** Scenario values contain only the explicit selection, never the SIP directory or credentials. */
 internal class BridgeRecipients(accounts: List<SipAccount>) {
-    val choices = accounts.filter { it.login != "robby" }.sortedBy { it.login }
+    val choices = accounts.filter { !SipDirectory.isReserved(it.login) }.sortedBy { it.login }
     private val directory = SipDirectory(choices)
 
     fun resolve(value: String): Set<String> = directory.recipients(value)

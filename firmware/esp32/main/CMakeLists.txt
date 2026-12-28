@@ -13,7 +13,7 @@ if(CONFIG_ROBBY_RFCOMM_LAB)
         "${bt_dir}/host/bluedroid/stack/include;${bt_dir}/host/bluedroid/common/include;${bt_dir}/host/bluedroid/common/include/common;${bt_dir}/common/include;${bt_dir}/common/osi/include")
 else()
     target_sources(${COMPONENT_LIB} PRIVATE "channel.c" "setup.c" "spp_channel.c" "ulaw.c"
-        "firmware_update.c" "firmware_update_idf.c")
+        "firmware_update.c" "firmware_update_idf.c" "reverse_call.c")
     if(ROBBY_OTA_FIXTURE)
         if(ROBBY_OTA_FIXTURE STREQUAL "NO_HFP" OR ROBBY_OTA_FIXTURE STREQUAL "NO_WIRE" OR ROBBY_OTA_FIXTURE STREQUAL "CRASH")
             target_compile_definitions(${COMPONENT_LIB} PRIVATE "ROBBY_OTA_${ROBBY_OTA_FIXTURE}")

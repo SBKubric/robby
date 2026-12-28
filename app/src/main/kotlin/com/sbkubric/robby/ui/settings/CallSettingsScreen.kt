@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -54,8 +56,13 @@ import com.sbkubric.robby.R
 import com.sbkubric.robby.applets.bridge.CallSettings
 import com.sbkubric.robby.applets.bridge.CallSettingsStore
 import com.sbkubric.robby.applets.bridge.CallStatus
+import com.sbkubric.robby.applets.bridge.DialPreview
 import com.sbkubric.robby.applets.bridge.ModuleAccess
+import com.sbkubric.robby.applets.bridge.listing
+import com.sbkubric.robby.applets.bridge.preview
+import com.sbkubric.robby.applets.bridge.unlisting
 import com.sbkubric.robby.checks.ServerPhoneChecks
+import com.sbkubric.robby.core.bridge.DialRules
 import com.sbkubric.robby.core.bridge.SipAccount
 import com.sbkubric.robby.core.module.RunningFirmware
 import com.sbkubric.robby.core.module.line
@@ -73,12 +80,23 @@ internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, mo
     var address by remember { mutableStateOf(initial.address) }
     var accounts by remember { mutableStateOf(initial.accounts) }
     var timeout by remember { mutableStateOf(initial.timeoutSeconds.toString()) }
+    // Numbers are private as well: like the directory, the rules are never part of Android's saved UI state.
+    var rules by remember { mutableStateOf(initial.dialRules) }
     // Never preload the saved password; its draft is not part of Android's saved UI state.
     val sipPassword = remember { TextFieldState() }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<Int?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
     val stale = snapshot.revision != opened.revision
+    /** What «Сохранить» would save: every field of the settings, so that none is lost by an edit of another. */
+    fun edited() = CallSettings(
+        enabled = enabled,
+        address = address,
+        sipPassword = sipPassword.text.toString().ifEmpty { initial.sipPassword },
+        accounts = accounts,
+        timeoutSeconds = timeout.toIntOrNull() ?: 0,
+        dialRules = rules,
+    )
 
     BackHandler { if (!busy) onBack() }
     Scaffold(topBar = { BackTopBar(stringResource(R.string.calls_title), { if (!busy) onBack() }) }) { padding ->
@@ -105,6 +123,17 @@ internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, mo
             SecretField(sipPassword, R.string.calls_sip_password, initial.sipPassword.isNotEmpty(), editable)
             DirectoryEditor(accounts, editable) { accounts = it }
             HorizontalDivider()
+            ReverseBridge(accounts, rules, editable) { rules = it }
+            // The scenario is offered for what is in force, not for a draft: leaving this screen drops the draft.
+            LocalReverseBridgeScenario.current?.takeIf { snapshot.settings?.accounts?.any { it.canCallViaSim } == true }?.let { open ->
+                Text(stringResource(R.string.calls_reverse_scenario_hint))
+                if (edited() != initial) {
+                    Text(stringResource(R.string.calls_reverse_scenario_save_first), style = MaterialTheme.typography.bodySmall)
+                } else {
+                    TextButton(onClick = open, enabled = !busy) { Text(stringResource(R.string.calls_reverse_scenario_create)) }
+                }
+            }
+            HorizontalDivider()
             ModuleSelector(address, editable) { address = it }
             if (enabled) BatteryExemption(editable)
             OutlinedTextField(
@@ -114,13 +143,7 @@ internal fun CallSettingsScreen(store: CallSettingsStore, status: CallStatus, mo
             )
             error?.takeUnless { snapshot.storageError || (stale && it == R.string.calls_error_stale) }?.let { CallError(it) }
             Button(enabled = editable, onClick = {
-                val update = CallSettings(
-                    enabled = enabled,
-                    address = address,
-                    sipPassword = sipPassword.text.toString().ifEmpty { initial.sipPassword },
-                    accounts = accounts,
-                    timeoutSeconds = timeout.toIntOrNull() ?: 0,
-                )
+                val update = edited()
                 val issue = update.validationError()
                 if (issue != null) {
                     error = issue.messageId()
@@ -285,6 +308,16 @@ private fun DirectoryEditor(accounts: List<SipAccount>, enabled: Boolean, onChan
     accounts.forEachIndexed { index, account ->
         Column(Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.calls_device_label, account.name, account.login))
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(account.canCallViaSim, enabled = enabled, role = Role.Checkbox) { allowed ->
+                    onChange(accounts.mapIndexed { i, other -> if (i == index) other.copy(canCallViaSim = allowed) else other })
+                },
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(account.canCallViaSim, onCheckedChange = null, enabled = enabled)
+                Text(stringResource(R.string.calls_account_can_call))
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = { editing = index }, enabled = enabled) { Text(stringResource(R.string.calls_account_edit)) }
                 TextButton(onClick = { onChange(accounts.filterIndexed { i, _ -> i != index }) }, enabled = enabled) {
@@ -329,7 +362,8 @@ private fun AccountDialog(initial: SipAccount?, onDismiss: () -> Unit, onApply: 
         confirmButton = {
             TextButton(onClick = {
                 val account = try {
-                    SipAccount(login = login, name = name.trim())
+                    // The right to call through the server phone belongs to the login: another login starts without it.
+                    SipAccount(login = login, name = name.trim(), canCallViaSim = initial?.canCallViaSim == true && login == initial.login)
                 } catch (_: IllegalArgumentException) {
                     null
                 }
@@ -338,6 +372,80 @@ private fun AccountDialog(initial: SipAccount?, onDismiss: () -> Unit, onApply: 
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.editor_cancel)) } },
     )
+}
+
+/**
+ * Set where the screens are put together: opens the editor with the reverse bridge's scenario filled in, not saved.
+ * `null` where there is no such way.
+ */
+internal val LocalReverseBridgeScenario = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/** The reverse bridge: what it costs, what it cannot do, and which numbers a caller with the right may dial. */
+@Composable
+private fun ReverseBridge(accounts: List<SipAccount>, rules: DialRules, enabled: Boolean, onRules: (DialRules) -> Unit) {
+    Text(stringResource(R.string.calls_reverse_title), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.calls_reverse_hint))
+    if (accounts.none { it.canCallViaSim }) Text(stringResource(R.string.calls_reverse_nobody))
+    Text(stringResource(R.string.calls_reverse_billing), color = MaterialTheme.colorScheme.error)
+    Text(stringResource(R.string.calls_reverse_waiting))
+
+    Text(stringResource(R.string.calls_rules_title), style = MaterialTheme.typography.titleSmall)
+    Row(
+        Modifier.fillMaxWidth().toggleable(rules.domesticDefault, enabled = enabled, role = Role.Switch) {
+            onRules(DialRules(it, rules.allowExact, rules.denyExact))
+        },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Switch(rules.domesticDefault, onCheckedChange = null, enabled = enabled)
+        Text(stringResource(R.string.calls_rules_domestic))
+    }
+    Text(stringResource(R.string.calls_rules_domestic_hint), style = MaterialTheme.typography.bodySmall)
+
+    // A number that is being typed: it shows what would be dialled before it is put on a list.
+    var number by remember { mutableStateOf("") }
+    val preview = rules.preview(number)
+    OutlinedTextField(
+        number, { number = it.take(DialRules.MAX_INPUT) }, label = { Text(stringResource(R.string.calls_rules_number)) },
+        supportingText = {
+            Text(
+                when (preview) {
+                    DialPreview.Empty -> stringResource(R.string.calls_rules_preview_empty)
+                    DialPreview.NotANumber -> stringResource(R.string.calls_rules_preview_invalid)
+                    is DialPreview.Allowed -> stringResource(R.string.calls_rules_preview_allowed, preview.number)
+                    is DialPreview.Denied -> stringResource(R.string.calls_rules_preview_denied, preview.number)
+                },
+            )
+        },
+        isError = preview == DialPreview.NotANumber,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for ((allow, label) in listOf(true to R.string.calls_rules_add_allow, false to R.string.calls_rules_add_deny)) {
+            val listed = rules.listing(number, allow)
+            TextButton(onClick = {
+                listed?.let(onRules)
+                number = ""
+            }, enabled = enabled && listed != null) { Text(stringResource(label)) }
+        }
+    }
+    if (rules.allowExact.size + rules.denyExact.size >= DialRules.MAX_EXACT) Text(stringResource(R.string.calls_rules_full))
+    ExactNumbers(R.string.calls_rules_allow, rules.allowExact, enabled) { onRules(rules.unlisting(it)) }
+    ExactNumbers(R.string.calls_rules_deny, rules.denyExact, enabled) { onRules(rules.unlisting(it)) }
+    Text(stringResource(R.string.calls_export_note), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun ExactNumbers(title: Int, numbers: List<String>, enabled: Boolean, onRemove: (String) -> Unit) {
+    if (numbers.isEmpty()) return
+    Text(stringResource(title), style = MaterialTheme.typography.labelLarge)
+    numbers.forEach { number ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(number, Modifier.weight(1f))
+            TextButton(onClick = { onRemove(number) }, enabled = enabled) { Text(stringResource(R.string.calls_account_remove)) }
+        }
+    }
 }
 
 private fun CallSettings.Issue.messageId(): Int = when (this) {

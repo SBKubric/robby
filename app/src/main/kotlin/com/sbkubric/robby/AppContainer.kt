@@ -21,6 +21,7 @@ import com.sbkubric.robby.applets.call.CallReadings
 import com.sbkubric.robby.applets.call.CallWatchPrefs
 import com.sbkubric.robby.applets.call.TelephonyCallState
 import com.sbkubric.robby.applets.call.phoneCalm
+import com.sbkubric.robby.applets.runEvents
 import com.sbkubric.robby.applets.sms.AndroidSmsSender
 import com.sbkubric.robby.applets.sms.SmsSendPrefs
 import com.sbkubric.robby.applets.system.ScenarioNotifier
@@ -40,10 +41,12 @@ import com.sbkubric.robby.core.applets.SystemApplet
 import com.sbkubric.robby.core.applets.TelegramApplet
 import com.sbkubric.robby.core.engine.ConnectorHealth
 import com.sbkubric.robby.core.engine.DeliverRuns
+import com.sbkubric.robby.core.engine.Event
 import com.sbkubric.robby.core.engine.HandleEvent
 import com.sbkubric.robby.core.engine.LiveScenarios
 import com.sbkubric.robby.core.engine.TestScenario
 import com.sbkubric.robby.core.log.ActivityLog
+import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.scenario.SaveScenario
 import com.sbkubric.robby.core.scenario.ScenarioRepository
 import com.sbkubric.robby.core.scenario.ScenarioValidator
@@ -125,6 +128,9 @@ class AppContainer(context: Context, moduleTuning: ModuleTuning) {
         ServerBridge.open(
             appContext, config, { callSettings.settings.value === config }, callReadings::isCurrent, publish,
             windowRefused = { appScope.launch { activityLog.add(windowWarning(clock.instant())) } }, moduleTuning, firmware,
+            // The reverse bridge: an incoming SIP call goes to the engine as every other event does (its ordinary
+            // scenarios are delivered at once), and a call that is refused is a line of the log.
+            handleSipEvent = { event: Event -> runEvents(listOf(event)) }, record = { run: Run -> activityLog.add(run) },
         ) { run ->
             appScope.launch { activityLog.update(run) }
         }

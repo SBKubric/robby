@@ -25,6 +25,7 @@ internal class ModuleAudio(private val frames: Int, private val window: Int) {
 
     // The current call.
     private var sid: Long? = null
+    private var paused: Long? = null
     private var counters: BridgeAudioCounters? = null
     private var tickAt = 0L
     private var nextSlot = 0L
@@ -39,6 +40,12 @@ internal class ModuleAudio(private val frames: Int, private val window: Int) {
     }
 
     fun start(sid: Long, now: Long, counters: BridgeAudioCounters?) {
+        if (paused == sid) { // The time of the pause counts, as it does for a stall.
+            this.sid = sid
+            this.counters = counters
+            paused = null
+            return
+        }
         stop()
         this.sid = sid
         this.counters = counters
@@ -46,8 +53,16 @@ internal class ModuleAudio(private val frames: Int, private val window: Int) {
         nextSlot = 0
     }
 
+    /** For [start] with the same call. */
+    fun pause() {
+        val call = sid
+        stop()
+        paused = call
+    }
+
     fun stop() {
         sid = null
+        paused = null
         counters = null
         turn = false
         waiting.clear()

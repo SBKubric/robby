@@ -10,6 +10,7 @@ if [ ! -f "$crypto" ]; then sh tests/run-host.sh; fi
     "$crypto" -o build-host/loopback_client
 client="$PWD/build-host/loopback_client"
 sh tests/run-radio.sh --build-only tests/ota_loopback_client.c build-host/ota_loopback_client
+sh tests/run-radio.sh --build-only tests/reverse_loopback_client.c build-host/reverse_loopback_client
 if [ "${1:-}" = --build-only ]; then printf '%s\n' "$client"; exit 0; fi
 
 # Resolve the compiler from the local cache only. Callers may override both jars
@@ -48,11 +49,19 @@ libs="$KOTLIN_STDLIB:${KOTLIN_LIBS:?Set KOTLIN_LIBS to the coroutines and serial
     "$core"/module/*.kt "$core"/module/update/*.kt "$core/log/ActivityLog.kt" "$core/applet/Applet.kt" "$core/applet/ParamValues.kt" \
     "$core/bridge/CallBridge.kt" "$core/bridge/BridgeAudioCounters.kt" \
     "$link/ModuleLink.kt" "$link/ModuleCalls.kt" "$link/ModuleAudio.kt" "$link/ModuleClosure.kt" "$link/ChannelLife.kt" \
-    tests/Loopback.kt tests/FirmwareLoopback.kt tests/FirmwareLinkLoopback.kt -d build-host/loopback.jar
+    tests/Loopback.kt tests/FirmwareLoopback.kt tests/FirmwareLinkLoopback.kt tests/ReverseLoopback.kt -d build-host/loopback.jar
 run() { "$java" -cp "build-host/loopback.jar:$libs" "$@"; }
 # `ota [case…]`: only the firmware update. ROBBY_OTA_ASSETS: assets/module of an APK, to transfer its image instead of a synthetic one.
+# `dial [case…]`: only the calls that the module dials.
+if [ "${1:-}" = dial ]; then
+    shift
+    run ReverseLoopbackKt "$PWD/build-host/reverse_loopback_client" "$@"
+    exit 0
+fi
+mode=${1:-all}
 if [ "${1:-}" != ota ]; then
     run LoopbackKt "$client" "$@"
     [ "$#" -eq 0 ] || exit 0
 else shift; fi
 run FirmwareLoopbackKt "$PWD/build-host/ota_loopback_client" "$@"
+[ "$mode" != all ] || run ReverseLoopbackKt "$PWD/build-host/reverse_loopback_client"

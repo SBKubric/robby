@@ -13,6 +13,12 @@ data class SipAccount(val login: String, val name: String, val canCallViaSim: Bo
     }
 }
 
+/**
+ * The accounts of one revision of the call settings: who is rung by the bridge and who may call through the server
+ * phone's SIM. The reserved logins are nobody's: `robby` is the server phone itself, and `anonymous` is what the SIP
+ * server lets through for a caller who hides. The settings neither accept nor store them; if a list still has one,
+ * it is not a recipient and has no right.
+ */
 class SipDirectory(accounts: List<SipAccount>) {
     private val byLogin = accounts.associateBy { it.login }
 
@@ -20,14 +26,24 @@ class SipDirectory(accounts: List<SipAccount>) {
         require(byLogin.size == accounts.size) { "Duplicate SIP login" }
     }
 
+    /** Whether the account with exactly this [login] may call through the server phone's SIM (the reverse bridge). */
+    fun canCallViaSim(login: String): Boolean = !isReserved(login) && byLogin[login]?.canCallViaSim == true
+
     /** A scenario stores `all` or `only:login,login`. Empty means fail the whole action, never broaden it. */
     fun recipients(selection: String): Set<String> {
-        if (selection == "all") return byLogin.keys - "robby"
+        if (selection == "all") return byLogin.keys - RESERVED
         if (!selection.startsWith("only:")) return emptySet()
         val selected = mutableSetOf<String>()
         for (login in selection.removePrefix("only:").splitToSequence(',')) {
-            if (login == "robby" || login !in byLogin || !selected.add(login)) return emptySet()
+            if (isReserved(login) || login !in byLogin || !selected.add(login)) return emptySet()
         }
         return selected
+    }
+
+    companion object {
+        private val RESERVED = setOf("anonymous", "robby")
+
+        /** A login no account of the directory may have. */
+        fun isReserved(login: String): Boolean = login in RESERVED
     }
 }

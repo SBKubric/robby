@@ -13,7 +13,20 @@
 #define B64(n) (((n)+2)/3*4)
 #define V1 "{\"v\":1,\"type\":\""
 static const char *const names[] = {NULL,"hfp","call","ack","error","answer","hangup","audio_start","audio_stop","ping","check",
-    "fw_query","fw_info","fw_begin","fw_data","fw_end","fw_status"};
+    "fw_query","fw_info","fw_begin","fw_data","fw_end","fw_status","dial","dial_cancel","dial_state"};
+
+static bool dial_state(const uint8_t *body)
+{
+    unsigned phase=body[0], code=body[1];
+    bool token=wire_get(body+2,4)!=0;
+    switch (phase) {
+    case 1: return !code && !token;
+    case 2: case 4: return !code && token;
+    case 5: return code<=9;
+    case 0x7f: return code>=1 && code<=5 && !token;
+    default: return false;
+    }
+}
 
 static bool ota_length(enum wire_type type, size_t n)
 {
@@ -160,7 +173,7 @@ size_t wire_write(wire_t *w, enum wire_type type, uint64_t sid,
 {
     if (!w->ready) return 0;
     if (w->tcp_tx > UINT32_MAX || sid > INT64_MAX || len > WIRE_BODY || (len && !body)) goto fail;
-    if (type >= W_FW_QUERY) {
+    if (wire_firmware(type)) {
         if (sid || (type != W_FW_INFO && type != W_FW_STATUS) || !ota_length(type, len)) goto fail;
         if (type == W_FW_INFO && (body[0] || body[1] != len-38)) goto fail;
         if (type == W_FW_STATUS) {
@@ -170,6 +183,8 @@ size_t wire_write(wire_t *w, enum wire_type type, uint64_t sid,
                 if (next || (!body[5] || (body[5] > 8 && body[5] != 10))) goto fail;
             } else if (body[5] || body[4] < 1 || body[4] > 3 || ((body[4] == 1) != (next == 0))) goto fail;
         }
+    } else if (type == W_DIAL_STATE) {
+        if (!wire_outgoing_sid(sid) || len!=6 || !dial_state(body)) goto fail;
     } else if ((type != W_PING && (type < W_HFP || type > W_ERROR)) || (type == W_PING && (sid || len))) goto fail;
     uint8_t aad[16], enc[WIRE_BODY + TAG];
     char text[B64(WIRE_BODY + TAG) + 1];
@@ -212,21 +227,26 @@ bool wire_read_mode(wire_t *w, const char *line, wire_frame_t *f, bool ota)
     const char *s = line;
     enum wire_type type;
     if (!prefix(&s, V1)) goto fail;
-    for (type = W_ANSWER; type <= W_FW_END; ++type) {
-        if (type == W_FW_INFO) continue;
+    for (type = W_ANSWER; type <= W_DIAL_CANCEL; ++type) {
+        if (type == W_FW_INFO || type == W_FW_STATUS) continue;
         const char *p = s;
         if (prefix(&p, names[type]) && prefix(&p, "\",\"sid\":\"")) { s = p; break; }
     }
-    if (type > W_FW_END || (type >= W_FW_QUERY && !ota) || !hex(&s, 16, &sid) || sid > INT64_MAX ||
+    if (type > W_DIAL_CANCEL || (!ota && (wire_firmware(type) || wire_reverse(type))) ||
+        !hex(&s, 16, &sid) || sid > INT64_MAX ||
         !prefix(&s, "\",\"seq\":\"") || !hex(&s, 8, &seq) || seq != w->tcp_rx ||
         !prefix(&s, "\",\"data\":\"") || !unb64(&s, enc, sizeof enc, &len) ||
         len < TAG || strcmp(s, "}\n")) goto fail;
     len -= TAG;
     header(aad, type, sid, (uint32_t)seq);
     if (!gcm(w->keys[TCP_IN], false, aad, sizeof aad, enc, len, f->body)) goto fail;
-    if (type >= W_FW_QUERY) {
+    if (wire_firmware(type)) {
         if (sid || !ota_length(type, len)) goto fail;
-    } else if ((type == W_PING && (sid || len)) || (type != W_PING && !sid) ||
+    } else if (wire_reverse(type)) {
+        if (!wire_outgoing_sid(sid) || (type==W_DIAL ? len<9 || len>16 : len!=0)) goto fail;
+    } else if (((type==W_CHECK || type==W_ANSWER) && (sid & WIRE_OUT_SID)) ||
+        ((sid & WIRE_OUT_SID) && !wire_outgoing_sid(sid)) ||
+        (type == W_PING && (sid || len)) || (type != W_PING && !sid) ||
         (type == W_AUDIO_START && (len != 2)) ||
         (type == W_AUDIO_STOP && len != 0) ||
         ((type == W_CHECK || type == W_ANSWER || type == W_HANGUP) && len != 4)) goto fail;

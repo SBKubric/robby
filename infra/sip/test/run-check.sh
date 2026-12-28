@@ -19,6 +19,9 @@
 #      re-encrypts); robby rejects with 486/403/480/404 -> office-phone gets
 #      the same code; office-phone hangs up while ringing -> robby gets CANCEL;
 #      robby offline; robby dials a number -> refused (404), nothing reaches it;
+#      a forged caller (sip-identity.py): office-phone's credentials with
+#      another login in From or P-Preferred-Identity, an anonymous From, no
+#      credentials -> robby never gets a call with another account's login;
 #   6. device limit: MAX_CONTACTS_PER_ACCOUNT=2, a third device of "mobile";
 #   7. live reload of the accounts file (robby-reload-accounts): new account,
 #      new password, removed account, a broken file; no restart, robby's
@@ -28,6 +31,9 @@
 # Needs root (the clients run in a private mount namespace with their own
 # /etc/hosts), Docker with compose, openssl, python3, and pjsua:
 #   PJSUA=/path/to/pjsua ./test/run-check.sh
+# Without root, where the kernel allows unprivileged user namespaces and the
+# user may use Docker: ROOTLESS=1 (the clients run in a user + mount namespace;
+# the server is the same).
 # Behind a TLS-inspecting proxy pass its CA for the image build:
 #   EXTRA_CA_FILE=/path/to/ca.pem
 # KEEP=1 leaves the server running. Output: test/out/summary.txt and logs.
@@ -41,6 +47,7 @@ PJSUA=${PJSUA:-$(command -v pjsua || true)}
 DOMAIN=${SIP_DOMAIN:-sip.sbkubric.com}
 CALL_SECS=${CALL_SECS:-10}
 KEEP=${KEEP:-0}
+ROOTLESS=${ROOTLESS:-0}
 PROJECT=${COMPOSE_PROJECT:-robby-sip-test}
 IMAGE=robby-flexisip:2.6.2-1
 NUMBER=+79001234567
@@ -49,9 +56,20 @@ NUMBER=+79001234567
 B2BUA_NET_PREFIX=${B2BUA_NET_PREFIX:-172.31.141}
 
 [[ -n "$PJSUA" && -x "$PJSUA" ]] || { echo "set PJSUA=/path/to/pjsua (test/build-pjsua-linux.sh builds one)" >&2; exit 2; }
-[[ $(id -u) -eq 0 ]] || { echo "run as root (unshare + bind-mount of /etc/hosts for the clients)" >&2; exit 2; }
+UNSHARE=(unshare -m)
+if [[ "$ROOTLESS" == 1 ]]; then
+  UNSHARE=(unshare -r -m)
+  "${UNSHARE[@]}" true || { echo "ROOTLESS=1: this kernel refuses unprivileged user namespaces, run as root" >&2; exit 2; }
+else
+  [[ $(id -u) -eq 0 ]] || { echo "run as root (unshare + bind-mount of /etc/hosts for the clients), or try ROOTLESS=1" >&2; exit 2; }
+fi
 for t in docker openssl python3 unshare; do command -v "$t" >/dev/null || { echo "missing: $t" >&2; exit 2; }; done
 
+# Without root, the server's own files from an earlier run (its log directory
+# belongs to the container's user) can only be removed from a container.
+if [[ "$ROOTLESS" == 1 && -d "$GEN" ]] && ! rm -rf "$GEN" 2>/dev/null; then
+  docker run --rm --entrypoint rm -v "$TEST:/t" "$IMAGE" -rf /t/generated
+fi
 rm -rf "$OUT" "$GEN"
 mkdir -p "$OUT" "$GEN/data/tls" "$GEN/data/log"
 
@@ -127,7 +145,7 @@ trap cleanup EXIT
 
 # Clients see the domain as this machine.
 printf '127.0.0.1 localhost\n127.0.0.1 %s\n' "$DOMAIN" > "$GEN/hosts"
-in_ns() { unshare -m sh -c 'mount --bind "$0" /etc/hosts && exec "$@"' "$GEN/hosts" "$@"; }
+in_ns() { "${UNSHARE[@]}" sh -c 'mount --bind "$0" /etc/hosts && exec "$@"' "$GEN/hosts" "$@"; }
 
 python3 "$TEST/wavtool.py" tone "$GEN/robby-tone.wav" 1000 60
 python3 "$TEST/wavtool.py" tone "$GEN/office-tone.wav" 440 60
@@ -288,6 +306,27 @@ wait || true
 robby_up nosrtp-robby 14 --auto-answer=200
 pj nosrtp-office 8 "${REG[@]}" "${OFFICE[@]}" --local-port=6070 --use-srtp=0 --duration=2 "sip:$NUMBER@$DOMAIN" || true
 wait || true
+
+# 5g. Who the caller may claim to be. Robby decides by the login in From of the
+# second leg, so office-phone (its own valid password) must not get a call to
+# robby with the login of another account (mobile) there. pjsua cannot forge
+# From: sip-identity.py sends these INVITEs. robby is online each time (it
+# rejects with 486) and stays for some seconds after the caller is done.
+id_call() { # tag sip-identity.py-args...
+  local tag=$1; shift
+  robby_up "id-$tag-robby" 12 --auto-answer=486
+  SIP_PASSWORD=$OFFICE_PW python3 "$TEST/sip-identity.py" --domain "$DOMAIN" --ca "$CA" "$@" \
+    > "$OUT/id-$tag-caller.log" 2>&1 || true
+  wait || true
+}
+ID_A=sip:office-phone@$DOMAIN ID_B=sip:mobile@$DOMAIN ID_ANON=sip:anonymous@anonymous.invalid
+# The same client with an honest From: proves that it can call at all.
+id_call honest --to "$NUMBER" --login office-phone --from-uri "$ID_A"
+id_call a --to "$NUMBER" --login office-phone --from-uri "$ID_B"
+id_call b --to "$NUMBER" --login office-phone --from-uri "$ID_ANON" --header "P-Preferred-Identity: <$ID_A>"
+id_call c --to "$NUMBER" --login office-phone --from-uri "$ID_ANON" --header "P-Preferred-Identity: <$ID_B>"
+id_call d --to robby --login office-phone --from-uri "$ID_A" --header "X-Robby-Number: $NUMBER"
+id_call e --to "$NUMBER" --from-uri "$ID_A"
 compose logs --no-color b2bua > "$OUT/b2bua.log" 2>&1 || true
 
 # 6. Device limit (MAX_CONTACTS_PER_ACCOUNT=2): three devices of "mobile", one
@@ -391,6 +430,21 @@ secs_between() { awk -v a="$2" -v b="$3" '
   function t(s) { split(s, x, ":"); return x[1] * 3600 + x[2] * 60 + x[3] }
   ta == "" && $0 ~ a { ta = t($1) } ta != "" && $0 ~ b { printf "%.1f", t($1) - ta; exit }' "$1"; }
 reason() { grep -m1 -oE 'DISCONNECTED \[reason=[0-9]+[^]]*' "$1" 2>/dev/null | sed 's/DISCONNECTED \[reason=//' || true; }
+# Step 5g: what the caller was told, what robby got.
+id_answers() { sed -n 's/^got:  //p' "$OUT/id-$1-caller.log" | grep -v '^100 ' | paste -sd'>' | sed 's/>/ -> /g' || true; }
+id_final() { sed -n 's/^final: \([0-9]*\).*/\1/p' "$OUT/id-$1-caller.log"; }
+id_header() { rx_invite "$OUT/id-$1-robby-pjsua.log" | tr -d '\r' | grep -m1 "^$2: " || true; } # tag header
+id_login() { id_header "$1" From | sed -nE 's/^From:[^<]*<sips?:([^@;>]*)@.*/\1/p'; }
+id_robby() { # tag
+  if no_invite "$OUT/id-$1-robby-pjsua.log"; then echo "nothing"; return; fi
+  local number; number=$(id_header "$1" X-Robby-Number)
+  echo "INVITE, $(id_header "$1" From | sed 's/;tag=.*//'), ${number:-no X-Robby-Number}"
+}
+id_line() { echo "    $2: caller got $(id_answers "$1"); robby got $(id_robby "$1")"; } # tag text
+id_online() { grep -q "registration success" "$OUT/id-$1-robby-pjsua.log"; }
+id_refused() { id_online "$1" && no_invite "$OUT/id-$1-robby-pjsua.log" && [[ "$(id_final "$1")" == 4?? ]]; }
+id_got() { [[ "$(id_login "$1")" == "$2" && "$(id_header "$1" X-Robby-Number)" == "X-Robby-Number: $NUMBER" ]]; } # tag login
+id_b_ok() { id_refused b || id_got b anonymous; }
 {
   echo "Flexisip local check, $(date -u '+%F %T UTC'), domain $DOMAIN -> 127.0.0.1"
   echo "Flexisip: $(docker run --rm --entrypoint flexisip "$IMAGE" --version 2>/dev/null | grep -m1 -oE 'version: [0-9.]+')"
@@ -449,6 +503,13 @@ reason() { grep -m1 -oE 'DISCONNECTED \[reason=[0-9]+[^]]*' "$1" 2>/dev/null | s
   echo "  robby offline -> office-phone gets: $(reason "$OUT/offline-office-pjsua.log")"
   echo "  robby dials $NUMBER -> $(reason "$OUT/loop-robby-tx-pjsua.log"); INVITEs at robby's other device: $(grep -c '^INVITE sip:' "$OUT/loop-robby-rx-pjsua.log" || true)"
   echo "  known limit, caller without SRTP: office-phone $(grep -m1 -oE 'SRTP status: [A-Za-z ]+' "$OUT/nosrtp-office-pjsua.log" || true), call $(reason "$OUT/nosrtp-office-pjsua.log"); robby $(grep -m1 -oE 'SRTP status: [A-Za-z]+' "$OUT/nosrtp-robby-pjsua.log" || true)"
+  echo "  caller's identity: credentials of office-phone (A); mobile is another account (B); robby is online and answers 486:"
+  id_line honest "control: number, From A"
+  id_line a "(a) number, From B"
+  id_line b "(b) number, From anonymous, P-Preferred-Identity A"
+  id_line c "(c) number, From anonymous, P-Preferred-Identity B"
+  id_line d "(d) robby directly, From A, own X-Robby-Number"
+  id_line e "(e) number, From A, no credentials"
   echo "  B2BUA state: $(tr -d ' \n' < "$OUT/b2bua-info.json" | cut -c1-200)"
   echo
   echo "[device limit: MAX_CONTACTS_PER_ACCOUNT=2, devices 1, 2, 3 of mobile registered in this order]"
@@ -518,6 +579,12 @@ reason() { grep -m1 -oE 'DISCONNECTED \[reason=[0-9]+[^]]*' "$1" 2>/dev/null | s
   check "number: caller's CANCEL reaches robby"   grep -qE '^CANCEL sip:' "$OUT/cancel-robby-pjsua.log"
   check "number: robby itself refused (404), no loop" bash -c "grep -qE 'DISCONNECTED \[reason=404' '$OUT/loop-robby-tx-pjsua.log' && ! grep -q '^INVITE sip:' '$OUT/loop-robby-rx-pjsua.log'"
   check "number: no client got 482 Loop Detected" bash -c "! grep -qh '^SIP/2.0 482' '$OUT'/*-pjsua.log"
+  check "identity: control call reaches robby as A" id_got honest office-phone
+  check "identity (a): From B refused"            id_refused a
+  check "identity (b): anonymous never becomes an account" id_b_ok
+  check "identity (c): P-Preferred-Identity B refused" id_refused c
+  check "identity (d): direct call shows login A" test "$(id_login d)" = office-phone
+  check "identity (e): no credentials refused"    id_refused e
   check "limit: third device accepted"           grep -q "registration success" "$OUT/limit-dev3-pjsua.log"
   check "limit: oldest device dropped (2 3 kept)" test "$(limit_devices "$OUT/limit-registrar.json")" = "2 3"
   check "reload: helper succeeded"               test "$RELOAD_RC" = 0

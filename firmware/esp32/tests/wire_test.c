@@ -3,6 +3,8 @@
 #include <string.h>
 #include "wire.h"
 #include "rec.h"
+#include "mbedtls/base64.h"
+#include "mbedtls/gcm.h"
 
 static size_t unhex(uint8_t *out, const char *hex)
 {
@@ -63,6 +65,67 @@ static void ota_vectors(wire_t w)
     puts("Wire OTA: seven exact vectors, outer frame, direction, length and phase checks");
 }
 
+#define REVERSE_LINE(name, seq, data) "{\"v\":1,\"type\":\"" name "\",\"sid\":\"4000000000000001\",\"seq\":\"" seq "\",\"data\":\"" data "\"}\n"
+static void reject_reverse_record(wire_t w,const char *name,unsigned type,uint64_t sid,const uint8_t *body,size_t n)
+{
+    uint8_t aad[16]={'R','B',1,type}, nonce[12]={0}, enc[32], text[64];
+    char line[150]; size_t len;
+    wire_put(aad+4,8,sid);
+    mbedtls_gcm_context g;
+    mbedtls_gcm_init(&g);
+    assert(!mbedtls_gcm_setkey(&g,MBEDTLS_CIPHER_ID_AES,w.keys[1],128));
+    assert(!mbedtls_gcm_crypt_and_tag(&g,MBEDTLS_GCM_ENCRYPT,n,nonce,sizeof nonce,aad,sizeof aad,body,enc,16,enc+n));
+    mbedtls_gcm_free(&g);
+    assert(!mbedtls_base64_encode(text,sizeof text,&len,enc,n+16));
+    assert(snprintf(line,sizeof line,"{\"v\":1,\"type\":\"%s\",\"sid\":\"%016llx\",\"seq\":\"00000000\",\"data\":\"%s\"}\n",
+                    name,(unsigned long long)sid,(char *)text)>0);
+    wire_frame_t f;
+    assert(!wire_read(&w,line,&f) && !w.ready);
+}
+
+static void reverse_vectors(wire_t w)
+{
+    const struct { unsigned type, seq, length; const char *line,*body; } v[] = {
+        {17,1,0x72,REVERSE_LINE("dial","00000001","EU4tJckP04JaF7J2Z5A311GGvFHk+FITHWseIw=="),"2b3730303030303030303030"},
+        {18,2,0x69,REVERSE_LINE("dial_cancel","00000002","PVHyluKq9eO3JU2FCC7xXw=="),""},
+        {19,3,0x70,REVERSE_LINE("dial_state","00000003","RmYyrNdlyL12+6lMbkqK2+0/LD7pOQ=="),"010000000000"},
+        {19,4,0x70,REVERSE_LINE("dial_state","00000004","D6A07lBw8uwEB7uHDZwoPTt1B0qRHQ=="),"020001020304"},
+        {19,5,0x70,REVERSE_LINE("dial_state","00000005","UuJJmMVDG+2bvThx5Ps4GM2qjso/vA=="),"040001020304"},
+        {19,6,0x70,REVERSE_LINE("dial_state","00000006","2qlxW3HekTyzOd3UwqBDa0xxuVnI9A=="),"050001020304"},
+        {19,6,0x70,REVERSE_LINE("dial_state","00000006","2qBxW3HetHYF78Qc3kyZ8xFRvlXTBw=="),"050901020304"},
+        {19,4,0x70,REVERSE_LINE("dial_state","00000004","CKI17FN0zJG/Ki0HW/VVRub4LH9ybA=="),"050200000000"},
+        {19,3,0x70,REVERSE_LINE("dial_state","00000003","OGQyrNdlh1J3djLxZYJE+uOOCPMVDw=="),"7f0200000000"},
+    };
+    uint64_t sid=UINT64_C(0x4000000000000001);
+    for (unsigned i=0;i<sizeof v/sizeof *v;++i) {
+        wire_t x=w; x.tcp_rx=x.tcp_tx=v[i].seq;
+        uint8_t body[16], rec[150]; char line[150]; wire_frame_t f;
+        size_t n=unhex(body,v[i].body);
+        assert(strlen(v[i].line)==v[i].length);
+        if(i<2) {
+            assert(wire_read(&x,v[i].line,&f));
+            assert(f.sid==sid && f.type==v[i].type && f.len==n && !memcmp(body,f.body,n));
+            x=w; x.tcp_rx=v[i].seq;
+            assert(!wire_read_mode(&x,v[i].line,&f,false));
+            reject_reverse_record(w,i==0?"dial":"dial_cancel",v[i].type,i==0?1:0,body,n);
+        } else {
+            assert(wire_write(&x,v[i].type,sid,body,n,line,sizeof line)==v[i].length);
+            assert(!strcmp(line,v[i].line));
+            assert(rec_put(rec,sizeof rec,2,(uint8_t *)line,v[i].length)==v[i].length+4);
+            assert(rec[0]==0xa5 && rec[1]==2 && wire_get(rec+2,2)==v[i].length);
+        }
+    }
+    const char *bad[]={"010001020304","040000000000","030001020304","050a01020304"};
+    for(unsigned i=0;i<sizeof bad/sizeof *bad;++i) {
+        uint8_t body[6]; char line[150]; wire_t x=w;
+        assert(!wire_write(&x,19,sid,body,unhex(body,bad[i]),line,sizeof line));
+    }
+    const uint8_t started[6]={1};
+    reject_reverse_record(w,"dial_state",W_DIAL_STATE,sid,started,sizeof started);
+    reject_reverse_record(w,"dial",W_DIAL,sid,started,sizeof started); // Structural length, not REFUSED alphabet.
+    puts("Wire reverse: nine exact vectors, authenticated SID/direction/length negatives and phase checks");
+}
+
 int main(void)
 {
     const char hello[] = "{\"v\":1,\"type\":\"hello\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"}\n";
@@ -82,6 +145,7 @@ int main(void)
     assert(wire_finish(&w, key, c, challenge, line, sizeof line) == strlen(finish));
     assert(strcmp(line, finish) == 0);
     ota_vectors(w);
+    reverse_vectors(w);
 
     const char body[] = "{\"state\":\"ringing\"}";
     const uint64_t sid = UINT64_C(0x0102030405060708);

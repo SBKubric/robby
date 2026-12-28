@@ -8,7 +8,9 @@ import android.content.pm.PackageManager
 import android.os.PowerManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.sbkubric.robby.core.bridge.DialRules
 import com.sbkubric.robby.core.bridge.SipAccount
+import com.sbkubric.robby.core.bridge.SipDirectory
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -218,12 +220,21 @@ private object AndroidKeys : CallSettingsFile.Keys {
     private fun keystore() = KeyStore.getInstance(PROVIDER).apply { load(null) }
 }
 
+/**
+ * The sealed document of the call settings: `RCS`, the version, a nonce and AES-GCM over the payload; the header is
+ * authenticated with it. The payload of version 3 is, as `DataOutputStream` writes it: enabled, the module's address,
+ * the SIP password, the timeout, the number of accounts; for each account its login, name and whether it may call
+ * through the server phone's SIM; then the number rules: the default for Russian numbers, the number of allowed
+ * numbers and each of them, the number of denied ones and each of them, both sorted; and nothing after that.
+ */
 internal object CallSettingsDocument {
     const val MAX_DOCUMENT_BYTES = 64 * 1024
     private const val NONCE_BYTES = 12
     private const val TAG_BITS = 128
-    private const val VERSION: Byte = 2
-    /** Had the name and password of a Wi-Fi network after the address. */
+    private const val VERSION: Byte = 3
+    /** An account was a login and a name: nobody had the right to call, and there were no number rules. */
+    private const val VERSION_WITHOUT_RIGHTS: Byte = 2
+    /** Had the name and password of a Wi-Fi network after the address, and no rights either. */
     private const val VERSION_WITH_WIFI: Byte = 1
     private const val HEADER_BYTES = 4
 
@@ -241,6 +252,13 @@ internal object CallSettingsDocument {
                 settings.accounts.forEach {
                     output.writeUTF(it.login)
                     output.writeUTF(it.name)
+                    output.writeBoolean(it.canCallViaSim)
+                }
+                val rules = settings.dialRules
+                output.writeBoolean(rules.domesticDefault)
+                for (numbers in listOf(rules.allowExact, rules.denyExact)) {
+                    output.writeInt(numbers.size)
+                    numbers.forEach(output::writeUTF) // Sorted by the rules themselves.
                 }
             }
             val header = header(VERSION)
@@ -259,28 +277,57 @@ internal object CallSettingsDocument {
         check(document.size in (payloadOffset + TAG_BITS / 8)..MAX_DOCUMENT_BYTES)
         val version = document[HEADER_BYTES - 1]
         val header = header(version)
-        check((version == VERSION || version == VERSION_WITH_WIFI) && document.copyOf(HEADER_BYTES).contentEquals(header))
+        val current = version == VERSION
+        check((current || version == VERSION_WITHOUT_RIGHTS || version == VERSION_WITH_WIFI) && document.copyOf(HEADER_BYTES).contentEquals(header))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, document, HEADER_BYTES, NONCE_BYTES))
         cipher.updateAAD(header)
         val plaintext = cipher.doFinal(document, payloadOffset, document.size - payloadOffset)
         return try {
             DataInputStream(ByteArrayInputStream(plaintext)).use { input ->
-                val enabled = input.readBoolean()
+                val enabled = if (current) input.readFlag() else input.readBoolean()
                 val address = input.readUTF()
                 if (version == VERSION_WITH_WIFI) repeat(2) { input.readUTF() }
                 val sipPassword = input.readUTF()
                 val timeout = input.readInt()
                 val count = input.readInt()
                 check(count in 0..CallSettings.MAX_ACCOUNTS)
-                val accounts = List(count) { SipAccount(login = input.readUTF(), name = input.readUTF()) }
+                // An earlier version gave nobody the right to call through the server phone, and had no number rules.
+                val listed = List(count) {
+                    SipAccount(login = input.readUTF(), name = input.readUTF(), canCallViaSim = current && input.readFlag())
+                }
+                val rules = if (current) input.readRules() else DialRules()
                 check(input.read() == -1)
-                val settings = CallSettings(enabled, address, sipPassword, accounts, timeout)
+                // Reserved logins are nobody's. An old list may still hold one: it leaves the list here, before any
+                // directory is made of it, and nothing else of the settings is lost.
+                val accounts = listed.filterNot { SipDirectory.isReserved(it.login) }
+                val dropped = accounts.size != listed.size
+                val settings = CallSettings(enabled && !(dropped && accounts.isEmpty()), address, sipPassword, accounts, timeout, rules)
                 check(settings.validationError() == null)
-                CallSettingsStore.Stored(settings, outdated = version != VERSION)
+                CallSettingsStore.Stored(settings, outdated = !current || dropped)
             }
         } finally {
             plaintext.fill(0)
         }
+    }
+
+    /** `DataInputStream.readBoolean` takes any byte but 0 for true; a document of ours has 0 or 1 only. */
+    private fun DataInputStream.readFlag(): Boolean = when (readUnsignedByte()) {
+        0 -> false
+        1 -> true
+        else -> error("Not a flag")
+    }
+
+    private fun DataInputStream.readRules(): DialRules {
+        val domesticDefault = readFlag()
+        // Each count is checked before anything is read or allocated by it.
+        val allowCount = readInt()
+        check(allowCount in 0..DialRules.MAX_EXACT)
+        val allow = List(allowCount) { readUTF() }
+        val denyCount = readInt()
+        check(denyCount in 0..DialRules.MAX_EXACT - allowCount)
+        val deny = List(denyCount) { readUTF() }
+        check(allow == allow.sorted() && deny == deny.sorted())
+        return DialRules(domesticDefault, allow, deny) // Refuses what is not canonical or is listed twice.
     }
 }

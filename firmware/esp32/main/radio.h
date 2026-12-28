@@ -31,6 +31,7 @@ bool radio_fw_hfp_open(void);
 bool radio_record(uint32_t epoch, radio_record_t *out);
 bool radio_has_record(uint32_t epoch);
 void radio_command(uint32_t epoch, const wire_frame_t *f, uint64_t now);
+bool radio_reverse_command(uint32_t epoch, const wire_frame_t *f, uint64_t arrived);
 media_t radio_media(uint32_t epoch);
 unsigned radio_pcm_out(uint32_t epoch, media_t m, unsigned frames, uint32_t *slot, uint8_t out[][WIRE_PCM]);
 void radio_pcm_in(uint32_t epoch, media_t m, uint32_t slot, const uint8_t in[WIRE_PCM]);

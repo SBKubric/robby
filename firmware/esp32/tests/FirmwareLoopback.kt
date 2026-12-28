@@ -10,6 +10,7 @@ import com.sbkubric.robby.core.module.FirmwareVersion
 import com.sbkubric.robby.core.module.FirmwareWire
 import com.sbkubric.robby.core.module.ModuleChannel as Ch
 import com.sbkubric.robby.core.module.ModuleCompatibility
+import com.sbkubric.robby.core.module.ModuleControlFrame
 import com.sbkubric.robby.core.module.ModuleControlType as Type
 import com.sbkubric.robby.core.module.ModuleHandshake
 import com.sbkubric.robby.core.module.ModuleRecord
@@ -83,7 +84,7 @@ internal class Module(client: String, base: File) : AutoCloseable {
             .takeWhile { it.type != '.' }.toList()
     }
 
-    fun report(): Map<String, Int> = String(ask('R').first { it.type == 'R' }.bytes).split(' ')
+    fun report(command: Char = 'R'): Map<String, Int> = String(ask(command).first { it.type == 'R' }.bytes).split(' ')
         .associate { it.substringBefore('=') to it.substringAfter('=').toInt() }
 
     fun otherSlot(size: Int): ByteArray = ask('F', size).first { it.type == 'F' }.bytes
@@ -100,7 +101,7 @@ internal class Module(client: String, base: File) : AutoCloseable {
 }
 
 /** Does with :core what ModuleLink does in the app: the order of the checks, of the pings and of the records is the same. */
-private class UpdatedPhone(val module: Module, image: FirmwareImage?) {
+internal class UpdatedPhone(val module: Module, image: FirmwareImage?) {
     var now = 1_000L
         private set
     val entries = mutableListOf<Entry>()
@@ -138,6 +139,8 @@ private class UpdatedPhone(val module: Module, image: FirmwareImage?) {
     val tape = ArrayDeque<String>()
     /** Runs when `fw_begin` can no longer be withdrawn and has not arrived yet; returns what the module says meanwhile. */
     var whileBeginTravels: () -> List<Event> = { emptyList() }
+    /** Takes every record instead of the update. */
+    var raw: ((ModuleControlFrame) -> Unit)? = null
 
     private fun note(line: String) {
         tape.addLast(line)
@@ -183,6 +186,8 @@ private class UpdatedPhone(val module: Module, image: FirmwareImage?) {
         val extended = updates.offers(MODULE) { true }
         connect(Ch.setup(ByteArray(32) { it.toByte() }, window, extended), extended)
     }
+
+    fun openRaw() = connect(Ch.setup(ByteArray(32) { it.toByte() }, Ch.FIRST_WINDOW, firmware = true), true)
 
     fun headset() {
         receive(module.ask('H'))
@@ -241,6 +246,7 @@ private class UpdatedPhone(val module: Module, image: FirmwareImage?) {
         val codec = wire ?: return // Closed by one of the records before this one.
         val frame = checkNotNull(codec.readControl(bytes.inputStream()))
         note("module → phone  ${frame.type} ${frame.payload.toHexString()}")
+        raw?.let { return it(frame) }
         heard += frame.type
         val update = checkNotNull(channel)
         val goesOn = when (frame.type) {
@@ -528,9 +534,10 @@ private val lockstepCases = listOf(
     },
 )
 
-fun main(args: Array<String>) {
+fun main(args: Array<String>) = runCases("firmware update", lockstepCases + linkCases, args)
+
+internal fun runCases(title: String, cases: List<Case>, args: Array<String>) {
     val client = args.first()
-    val cases = lockstepCases + linkCases
     val chosen = args.drop(1).ifEmpty { cases.map { it.name } }.map { name -> cases.firstOrNull { it.name == name } ?: error("Unknown case: $name") }
     val file = File.createTempFile("ota-base", ".bin")
     var failures = 0
@@ -543,13 +550,13 @@ fun main(args: Array<String>) {
                 println("OK       ${case.name}: ${case.what}\n         $outcome")
             } catch (e: Exception) {
                 failures++
-                println("MISMATCH ${case.name}: ${case.what}\n         $e at ${e.stackTrace.firstOrNull { "FirmwareLoopback" in (it.fileName ?: "") }}")
+                println("MISMATCH ${case.name}: ${case.what}\n         $e at ${e.stackTrace.firstOrNull { "Loopback.kt" in (it.fileName ?: "") }}")
                 module.story().forEach { println("           $it") }
             }
         }
     } finally {
         file.delete()
     }
-    println("C ↔ Kotlin firmware update: ${chosen.size - failures} of ${chosen.size} cases passed")
+    println("C ↔ Kotlin $title: ${chosen.size - failures} of ${chosen.size} cases passed")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

@@ -249,6 +249,7 @@ class ModuleFirmwareTest {
     fun `the row of the scenario itself tells why its call was not served`() {
         val row = Run("home", "Дом", Instant.EPOCH, RunStatus.FAILED, "Выполнение действия прервано.", id = 19)
         assertEquals(row.copy(status = RunStatus.SKIPPED, message = "Входящий звонок не обслужен мостом: обновляется прошивка модуля."), notServed(row))
+        assertEquals("Входящий GSM-вызов не обслужен: идёт обратный мост.", notServed(row, FirmwareUpdate.REVERSED).message)
     }
 
     @Test

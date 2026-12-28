@@ -125,7 +125,7 @@ class CallSettingsStoreTest {
         assertEquals(configured, store.state.first { it.loaded }.settings)
         assertEquals(configured, store.settings.value)
         assertEquals(1, storage.writes)
-        assertEquals("RCS\u0002", storage.document.copyOf(4).toString(Charsets.US_ASCII))
+        assertEquals("RCS\u0003", storage.document.copyOf(4).toString(Charsets.US_ASCII))
         assertFalse("synthetic-wifi-password" in storage.plaintext() || "Synthetic network" in storage.plaintext())
 
         // The next start finds nothing to do.
@@ -147,7 +147,7 @@ class CallSettingsStoreTest {
         val next = CallSettingsStore(storage, Dispatchers.IO) { true }.state.first { it.loaded }
         assertEquals(configured, next.settings)
         assertFalse(next.migrationPending)
-        assertEquals(2, storage.document[3])
+        assertEquals(3, storage.document[3])
     }
 
     @Test
@@ -164,7 +164,7 @@ class CallSettingsStoreTest {
         assertEquals(CallSettingsStore.SaveResult.SAVED, store.save(store.state.value.revision, configured))
         assertFalse(store.state.value.migrationPending)
         assertEquals(configured, store.settings.value)
-        assertEquals(2, storage.document[3])
+        assertEquals(3, storage.document[3])
     }
 
     @Test
@@ -173,7 +173,7 @@ class CallSettingsStoreTest {
         for ((document, version) in listOf(documentV1(key, "net", "secret") to 2, CallSettingsDocument.seal(configured, key) to 1)) {
             document[3] = version.toByte()
             assertFailsWith<AEADBadTagException> { CallSettingsDocument.open(document, key) }
-            document[3] = 3
+            document[3] = 4
             assertFailsWith<IllegalStateException> { CallSettingsDocument.open(document, key) }
         }
     }

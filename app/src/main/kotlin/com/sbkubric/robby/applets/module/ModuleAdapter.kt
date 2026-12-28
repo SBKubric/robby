@@ -20,6 +20,7 @@ import com.sbkubric.robby.applets.call.TelephonyCallState
 import com.sbkubric.robby.core.applet.CallState
 import com.sbkubric.robby.core.bridge.BridgeAudioCounters
 import com.sbkubric.robby.core.bridge.CallBridge
+import com.sbkubric.robby.core.bridge.ReverseSession.Target
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.flow.StateFlow
@@ -54,8 +55,17 @@ class ModuleAdapter internal constructor(
         fun mayAnswer(callId: Long): Boolean
         /** Whether an update may still begin on this owner's channel. It must not wait: a lock is held. */
         fun mayUpdate(): Boolean
+        /** Whether the number of this call may still leave. */
+        fun mayDial(callId: Long, channel: Long): Boolean = false
         /** Counters of this call's audio, or null once it is over. */
         fun audioCounters(callId: Long): BridgeAudioCounters?
+
+        // What the adapter really calls. A call from the phone has a number of its own on each channel, see [readyChannel].
+        fun onEvent(event: CallBridge.Event, channel: Long) = onEvent(event)
+        fun onMediaReady(callId: Long, ready: Boolean, channel: Long) = onMediaReady(callId, ready)
+        fun onAudioStarted(callId: Long, started: Boolean, channel: Long) = onAudioStarted(callId, started)
+        fun onPcm(callId: Long, slot: Long, pcm: ByteArray, channel: Long) = onPcm(callId, slot, pcm)
+        fun pollPcm(callId: Long, channel: Long): ByteArray? = pollPcm(callId)
     }
 
     private val app = context.applicationContext ?: context
@@ -106,6 +116,23 @@ class ModuleAdapter internal constructor(
         latestBoundLink = link.identity
         true
     }
+
+    /** See [ModuleLink.bindOutgoing]: these numbers begin anew with each channel, so everything about them names it. */
+    fun bindOutgoing(): Target? {
+        val current = attempt?.takeUnless { closed.get() } ?: return null
+        return current.readyLink()?.bindOutgoing()?.let { Target(current.channel, it) }
+    }
+
+    private fun link(channel: Long): ModuleLink? = attempt?.takeIf { it.channel == channel }?.link
+
+    fun release(target: Target) { link(target.channel)?.release(target.sid) }
+
+    /** Without a look at [isReady]: the link knows better what it can still take. If there is none, its channel is closed. */
+    fun dispatch(effect: CallBridge.Effect, channel: Long): Boolean = link(channel)?.dispatch(effect) == true
+
+    fun quiet(): Boolean = attempt?.readyLink()?.quiet() == true
+
+    fun holdsBack(channel: Long, deadline: Long): Boolean = link(channel)?.holdsBack(deadline) == true
 
     fun release(callId: Long) {
         attempt?.link?.release(callId)
@@ -159,6 +186,9 @@ class ModuleAdapter internal constructor(
             if (current != null) {
                 val ends = current.life.stopped || device == null || (!current.connected && now >= current.connectDeadline)
                 if (current.life.over || ends && current.finish(now)) attempt = null
+                else if (!ends && current.readyLink()?.quiet() == true) {
+                    firmware?.let { it.updates.probe(address, now, it.calm) { current.life.stop() } }
+                }
                 return
             }
             if (device == null || !health.mayOpen(now) || closed.get()) return
@@ -323,13 +353,13 @@ class ModuleAdapter internal constructor(
                             listener.onReady(ready, channel)
                         }
                     },
-                    onEvent = { event -> life.report { listener.onEvent(event) } },
+                    onEvent = { event -> life.report { listener.onEvent(event, channel) } },
                     mayAnswer = { id -> allowed() && listener.mayAnswer(id) },
                     trusted = ::trusted,
-                    onMediaReady = { id, ready -> life.report { listener.onMediaReady(id, ready) } },
-                    onAudioStarted = { id, started -> life.report { listener.onAudioStarted(id, started) } },
-                    onPcm = { id, slot, pcm -> life.report { listener.onPcm(id, slot, pcm) } },
-                    pollPcm = listener::pollPcm,
+                    onMediaReady = { id, ready -> life.report { listener.onMediaReady(id, ready, channel) } },
+                    onAudioStarted = { id, started -> life.report { listener.onAudioStarted(id, started, channel) } },
+                    onPcm = { id, slot, pcm -> life.report { listener.onPcm(id, slot, pcm, channel) } },
+                    pollPcm = { id -> listener.pollPcm(id, channel) },
                     mayHangup = ::allowed,
                     audioCounters = listener::audioCounters,
                     onClosed = { reason -> explain(reason, opened.greeted) },
@@ -340,6 +370,7 @@ class ModuleAdapter internal constructor(
                     firmware = updates,
                     phoneCalm = { firmware?.calm?.invoke() == true },
                     mayUpdate = { trusted() && listener.mayUpdate() },
+                    mayDial = { id -> allowed() && listener.mayDial(id, channel) },
                 )
                 lastLink = opened
                 link = opened

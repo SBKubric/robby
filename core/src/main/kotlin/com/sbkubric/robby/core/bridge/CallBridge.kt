@@ -1,5 +1,7 @@
 package com.sbkubric.robby.core.bridge
 
+import com.sbkubric.robby.core.module.DialState
+
 /**
  * One forward bridge, driven by one sequential owner. This class does not read clocks or run I/O.
  * Sample `nowMillis` when dispatching, not when a callback was queued. Dispatch in monotonic order.
@@ -24,7 +26,9 @@ class CallBridge(
     }
 
     /** A specific established dialog, not the recipient's INVITE transaction. */
-    data class SipDialog(val recipient: String, val id: String)
+    data class SipDialog(val recipient: String, val id: String) {
+        override fun toString() = "SipDialog($id)" // A login has no place in a trace.
+    }
 
     /** Fixed diagnostic categories only. Never pass a native dump or remote reason phrase to the log. */
     enum class MediaWait {
@@ -34,6 +38,9 @@ class CallBridge(
         /** The path is usable, but no protected audio arrived: after ICE, or after an answer without ICE. */
         NO_RTP, NO_RTP_PLAIN,
     }
+
+    /** [REFUSED]: by the owner's last check or because the module has reported a call. */
+    enum class NotDialledReason { REFUSED, LATE, CHANNEL_LOST }
 
     sealed interface Event {
         val callId: Long
@@ -69,6 +76,14 @@ class CallBridge(
         /** Trusted control was lost. Any previous proof of ownership can no longer authorize CHUP. */
         data class ModuleLost(override val callId: Long) : Event
         data class Cancel(override val callId: Long) : Event
+
+        // Only for calls from the phone, see [ReverseCall]. Each accepted [Effect.Dial] is followed by exactly one of the
+        // first two, before anything else about this call.
+        /** The number may have reached the module. */
+        data class Dialled(override val callId: Long, val atMillis: Long) : Event
+        data class NotDialled(override val callId: Long, val reason: NotDialledReason) : Event
+        /** [atMillis]: when the record came, however late it is applied. */
+        data class DialProgress(override val callId: Long, val state: DialState, val atMillis: Long) : Event
     }
 
     sealed interface Effect {
@@ -92,6 +107,10 @@ class CallBridge(
          * [late]: the attempt is over, so also require the sound to be with the module, and keep to a time limit.
          */
         data class HangUpGsm(override val callId: Long, val late: Boolean = false) : Effect
+        /** Leaves only if the owner still permits it, the line is quiet and `now < beforeMillis`. [HangUpGsm] ends such a call. */
+        data class Dial(override val callId: Long, val number: String, val beforeMillis: Long) : Effect {
+            override fun toString() = "Dial($callId)"
+        }
         /** Terminal result of an accepted attempt, not an acknowledgement that effects executed. */
         data class Finished(override val callId: Long, val outcome: Outcome) : Effect
     }

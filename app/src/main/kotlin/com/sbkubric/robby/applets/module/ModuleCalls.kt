@@ -2,6 +2,10 @@ package com.sbkubric.robby.applets.module
 
 import com.sbkubric.robby.core.bridge.CallBridge.Effect
 import com.sbkubric.robby.core.bridge.CallBridge.Event
+import com.sbkubric.robby.core.bridge.CallBridge.NotDialledReason
+import com.sbkubric.robby.core.module.DialEnd
+import com.sbkubric.robby.core.module.DialState
+import com.sbkubric.robby.core.module.DialWire
 import com.sbkubric.robby.core.module.ModuleControlFrame
 import com.sbkubric.robby.core.module.ModuleControlType as Type
 import java.io.IOException
@@ -34,6 +38,25 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
         var stopRequested = false
     }
 
+    private enum class Dial { NEW, QUEUED, SENT, DROPPED }
+
+    /** A call from the phone. Unlike an incoming one it gets its token from `dial_state` only, never from `call`. */
+    private class Outgoing(val sid: Long) {
+        var released = false
+        var dial = Dial.NEW
+        var dialledAt = 0L
+        var dropped = NotDialledReason.REFUSED
+        var verdictTold = false
+        var phase: DialState.Phase? = null
+        var token = 0
+        var endAsked = false
+        var audio = Audio.NEW
+        var stopRequested = false
+        var otherTold = false
+        val over get() = phase == DialState.Phase.END || phase == DialState.Phase.REFUSED
+        val answered get() = phase == DialState.Phase.ANSWERED
+    }
+
     private var state: State? = null
     private var stateToken = 0
     private var sco = false
@@ -45,18 +68,24 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
     private val seenRings = mutableSetOf<Int>()
     private var binding: Binding? = null
     private var lastBoundId = 0L
+    private var outgoing: Outgoing? = null // Holds the line of this channel.
+    private var lastDialled: Outgoing? = null // The module may still speak of it.
+    private var dialled = 0L // Numbers that may have reached the module.
     private var unconfirmed: Binding? = null // A hangup under way. Its ack may come after the end of the call.
 
     data class Pending(val effect: Effect, val expiresAt: Long)
-    data class Command(val type: Type, val sid: Long, val body: ByteArray, val before: Long)
+    data class Command(val type: Type, val sid: Long, val body: ByteArray, val before: Long) {
+        override fun toString() = "Command(redacted)" // The body may be a number.
+    }
     /** [wait]: neither yes nor no yet, so ask again. */
     data class Decision(val command: Command? = null, val event: Event? = null, val wait: Boolean = false)
     data class Reply(val event: Event? = null, val audioRejected: Long? = null)
-    data class Media(val scoId: Long?, val audioId: Long?)
+    /** [pausedId]: its sound goes on as soon as SCO is back. */
+    data class Media(val scoId: Long?, val audioId: Long?, val pausedId: Long? = null)
 
     @Synchronized
     fun bind(id: Long, phoneIdle: Long): Boolean {
-        if (!ready() || id <= 0) return false
+        if (!ready() || id <= 0 || outgoing != null) return false
         val current = binding
         if (current != null) return current.id == id && !current.released && current.ringReceivedAt > phoneIdle
         if (id <= lastBoundId || eligibleToken == 0 || eligibleAt <= phoneIdle ||
@@ -67,8 +96,20 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
         return true
     }
 
+    /** The number of a call is used up only by a `dial` that may have left. */
+    @Synchronized
+    fun bindOutgoing(): Long? {
+        if (!ready() || !quiet() || dialled == DialWire.MAX_COUNTER) return null
+        return Outgoing(DialWire.sid(dialled + 1)).also { outgoing = it }.sid
+    }
+
     @Synchronized
     fun release(id: Long) {
+        outgoing?.takeIf { it.sid == id }?.let {
+            it.released = true
+            it.stopRequested = true
+            letGo()
+        }
         binding?.takeIf { it.id == id && !it.released }?.let {
             it.released = true
             if (it.answer == Answer.SENT || it.answer == Answer.ACKED || it.answer == Answer.OWNED) limitLateHangup(it)
@@ -78,6 +119,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
 
     @Synchronized
     fun enqueue(effect: Effect, offer: (Pending) -> Boolean): Boolean {
+        if (DialWire.outgoing(effect.callId)) return enqueueOutgoing(effect, offer)
         val call = binding?.takeIf { it.id == effect.callId && ready() } ?: return false
         // The owner may ask for a late hangup just before it lets the call go.
         val late = effect is Effect.HangUpGsm && (effect.late || call.released)
@@ -114,6 +156,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
     @Synchronized
     fun prepare(pending: Pending, answerAllowed: Boolean): Decision {
         val effect = pending.effect
+        if (DialWire.outgoing(effect.callId)) return prepareOutgoing(pending)
         val call = binding?.takeIf { it.id == effect.callId && ready() } ?: return Decision()
         val now = clock()
         if (call.released && effect !is Effect.HangUpGsm && effect !is Effect.StopAudio) return Decision()
@@ -203,6 +246,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
 
     @Synchronized
     fun media(): Media {
+        outgoing?.let { return media(it) }
         val call = binding?.takeIf { !it.released && ready() && it.token == stateToken && sco }
             ?: return Media(null, null)
         val flows = !call.stopRequested && !call.hangupPrepared && active(call) && call.audio == Audio.STARTED
@@ -223,7 +267,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
             // Bound memory for an always-on server; rotate the connection before forgetting tokens.
             if (seenRings.size >= 4096) invalid()
             val fresh = seenRings.add(token)
-            if (fresh && state == State.IDLE) {
+            if (fresh && state == State.IDLE && outgoing == null) {
                 eligibleToken = token
                 eligibleAt = receivedAt
             }
@@ -232,6 +276,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
         state = next
         stateToken = token
         sco = body[5] == 1.toByte()
+        outgoing?.let { return otherCall(it) }
         val call = binding ?: return null
         if (!sco && call.audio != Audio.NEW) call.stopRequested = true
         val soundLeaves = active(call) && call.scoSeen && !sco && !call.scoGone
@@ -270,6 +315,7 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
         val token = body.int
         if (code !in COMMAND_CODES) invalid()
         val ok = frame.type == Type.ACK
+        if (DialWire.outgoing(frame.sessionId)) return replyOutgoing(frame.sessionId, code, token, ok)
         if (code == HANGUP) {
             // Refused or not, it is not repeated.
             val asked = unconfirmed?.takeIf { it.id == frame.sessionId && it.token == token } ?: return Reply()
@@ -317,10 +363,178 @@ internal class ModuleCalls(private val ready: () -> Boolean, private val clock: 
 
     /** The module has reported that there is neither a call nor SCO, and no bridge has anything left to do with one. */
     @Synchronized
-    fun quiet(): Boolean = state == State.IDLE && !sco && binding == null
+    fun quiet(): Boolean = state == State.IDLE && !sco && binding == null && outgoing == null
 
     @Synchronized
     fun lost(): Event? = binding?.takeUnless { it.released }?.let { Event.ModuleLost(it.id) }
+        ?: outgoing?.takeUnless { it.released }?.let { Event.ModuleLost(it.sid) }
+
+    // --- Calls from the phone ------------------------------------------------------------------------------------------
+
+    /** A channel may only seem to have stalled. The one end of a call waits for the verdict: it leaves, or the channel ends. */
+    private fun mayStillLeave(effect: Effect) = effect is Effect.HangUpGsm || ready()
+
+    private fun enqueueOutgoing(effect: Effect, offer: (Pending) -> Boolean): Boolean {
+        val call = outgoing?.takeIf { it.sid == effect.callId && !it.released && mayStillLeave(effect) } ?: return false
+        val expiresAt = when (effect) {
+            is Effect.Dial -> if (call.dial == Dial.NEW) effect.beforeMillis else return false
+            is Effect.HangUpGsm -> if (!call.endAsked) Long.MAX_VALUE else return false
+            is Effect.StartAudio -> clock() + 2_000
+            is Effect.StopAudio -> Long.MAX_VALUE
+            else -> return false
+        }
+        if (!offer(Pending(effect, expiresAt))) return false
+        when (effect) {
+            is Effect.Dial -> call.dial = Dial.QUEUED
+            is Effect.HangUpGsm -> call.endAsked = true // From here on the number may not leave any more.
+            is Effect.StopAudio -> call.stopRequested = true
+            else -> Unit
+        }
+        return true
+    }
+
+    private fun prepareOutgoing(pending: Pending): Decision {
+        val effect = pending.effect
+        val call = outgoing?.takeIf { it.sid == effect.callId && mayStillLeave(effect) } ?: return Decision()
+        fun send(type: Type, body: ByteArray) = Decision(Command(type, call.sid, body, pending.expiresAt))
+        return when (effect) {
+            is Effect.Dial -> {
+                if (mayLeave(call, pending.expiresAt)) send(Type.DIAL, DialWire.number(effect.number))
+                else Decision(event = verdict())
+            }
+            // Which command it will be is decided by the writer: see [endLeaves].
+            is Effect.HangUpGsm -> if (call.dial == Dial.SENT && !call.over) send(Type.DIAL_CANCEL, byteArrayOf()) else Decision()
+            is Effect.StartAudio -> if (clock() < pending.expiresAt && call.answered && sco && call.audio == Audio.NEW && !call.stopRequested && !call.endAsked) {
+                call.audio = Audio.START_SENT
+                send(Type.AUDIO_START, byteArrayOf(CODEC_ULAW, audioFrames.toByte()))
+            } else Decision()
+            is Effect.StopAudio -> if (!call.over && (call.audio == Audio.START_SENT || call.audio == Audio.STARTED)) {
+                call.audio = Audio.STOP_SENT
+                send(Type.AUDIO_STOP, byteArrayOf())
+            } else Decision()
+            else -> Decision()
+        }
+    }
+
+    /** After a no the number will never leave, and [verdict] says so. */
+    private fun mayLeave(call: Outgoing, before: Long): Boolean {
+        if (call.dial != Dial.QUEUED) return false
+        val reason = when {
+            !ready() -> NotDialledReason.CHANNEL_LOST
+            clock() >= before -> NotDialledReason.LATE
+            call.endAsked || call.released || state != State.IDLE || sco -> NotDialledReason.REFUSED
+            else -> return true
+        }
+        drop(call, reason)
+        return false
+    }
+
+    private fun drop(call: Outgoing, reason: NotDialledReason) {
+        call.dial = Dial.DROPPED
+        call.dropped = reason
+    }
+
+    /** The writer's last question about a number. [allowed]: by the owner and by the reports that wait to be applied. */
+    @Synchronized
+    fun dialLeaves(command: Command, allowed: Boolean): Boolean {
+        val call = outgoing?.takeIf { it.sid == command.sid } ?: return false
+        if (!mayLeave(call, command.before)) return false
+        if (!allowed) {
+            drop(call, NotDialledReason.REFUSED)
+            return false
+        }
+        call.dial = Dial.SENT
+        call.dialledAt = clock()
+        lastDialled = call
+        dialled++
+        return true
+    }
+
+    /** What has become of the number, once. */
+    @Synchronized
+    fun verdict(): Event? {
+        val call = outgoing?.takeIf { !it.verdictTold && (it.dial == Dial.SENT || it.dial == Dial.DROPPED) } ?: return null
+        call.verdictTold = true
+        return if (call.dial == Dial.SENT) Event.Dialled(call.sid, call.dialledAt) else Event.NotDialled(call.sid, call.dropped)
+    }
+
+    /** At the end of the channel: a number that is still here has not left. */
+    @Synchronized
+    fun abandonDial() { outgoing?.takeIf { it.dial == Dial.QUEUED }?.let { drop(it, NotDialledReason.CHANNEL_LOST) } }
+
+    /** The writer's last question about the end of a call: the one command for it, or null if it is over by itself. */
+    @Synchronized
+    fun endLeaves(sid: Long): Command? {
+        val call = outgoing?.takeIf { it.sid == sid && !it.over } ?: return null
+        val token = ByteBuffer.allocate(4).putInt(call.token).array()
+        return if (call.token == 0) Command(Type.DIAL_CANCEL, sid, byteArrayOf(), Long.MAX_VALUE) else Command(Type.HANGUP, sid, token, Long.MAX_VALUE)
+    }
+
+    @Synchronized
+    fun dialState(frame: ModuleControlFrame, receivedAt: Long): Event? {
+        val news = DialWire.state(frame.payload) ?: invalid()
+        val call = lastDialled ?: invalid()
+        if (frame.sessionId > call.sid) invalid()
+        if (frame.sessionId < call.sid) return null // Another call has got the line since.
+        val before = call.phase
+        val follows = when (news.phase) {
+            DialState.Phase.STARTED, DialState.Phase.REFUSED -> before == null
+            DialState.Phase.OWNED -> before == DialState.Phase.STARTED
+            DialState.Phase.ANSWERED -> before == DialState.Phase.STARTED || before == DialState.Phase.OWNED
+            DialState.Phase.END -> endFollows(checkNotNull(news.end), call)
+        }
+        if (!follows || call.token != 0 && news.token != call.token) invalid()
+        call.phase = news.phase
+        if (call.token == 0) call.token = news.token
+        letGo()
+        return Event.DialProgress(call.sid, news, receivedAt).takeUnless { call.released }
+    }
+
+    private fun endFollows(end: DialEnd, call: Outgoing): Boolean = when {
+        call.over -> false
+        call.phase == null -> end == DialEnd.CANCELLED
+        else -> when (end) {
+            DialEnd.ENDED -> call.answered
+            DialEnd.BUSY, DialEnd.NO_ANSWER, DialEnd.UNAVAILABLE, DialEnd.EXPIRED -> !call.answered
+            // NO_SOUND as well: the module may stop by itself, and it does not tell of an answer that it finds after a stop.
+            DialEnd.CANCELLED, DialEnd.UNPROVED, DialEnd.SOUND_TAKEN, DialEnd.UNCONFIRMED, DialEnd.NO_SOUND -> true
+        }
+    }
+
+    /** Whether the module still has to say what has become of a call. */
+    @Synchronized
+    fun awaitsEnd(): Boolean = outgoing?.let { it.dial == Dial.SENT && !it.released && !it.over } == true
+
+    private fun media(call: Outgoing): Media {
+        if (call.released || !call.answered || !ready() || state == State.IDLE || state == State.WAITING || state == State.RINGING) return Media(null, null)
+        val flows = call.audio == Audio.STARTED && !call.stopRequested && !call.endAsked
+        return Media(call.sid.takeIf { sco }, call.sid.takeIf { sco && flows }, call.sid.takeIf { !sco && flows })
+    }
+
+    /**
+     * `call` tells of a call from the phone only that there is one, and that there is another one. Before the answer WAITING may
+     * be no more than `call` and `callsetup` changing one after the other; the module knows and ends the call if it is not.
+     */
+    private fun otherCall(call: Outgoing): Event? {
+        if (call.released && state == State.IDLE) outgoing = null // Whatever has become of it, the line is free.
+        if (call.released || call.dial != Dial.SENT || call.over || call.otherTold) return null
+        if (state != State.RINGING && !(state == State.WAITING && call.answered)) return null
+        call.otherTold = true
+        return Event.CallWaiting(call.sid)
+    }
+
+    private fun replyOutgoing(sid: Long, code: Int, token: Int, ok: Boolean): Reply {
+        val call = outgoing?.takeIf { it.sid == sid && it.token == token } ?: return Reply()
+        if (code == AUDIO_STOP && call.audio == Audio.STOP_SENT) call.audio = Audio.DONE
+        // SCO may have gone meanwhile. The module's sound has been started all the same, and there is no second start.
+        if (code == AUDIO_START && call.audio == Audio.START_SENT) {
+            call.audio = if (ok) Audio.STARTED else Audio.DONE
+            return Reply(audioRejected = sid.takeUnless { ok })
+        }
+        return Reply() // The end of the call is told by `dial_state`, whatever has become of the hangup.
+    }
+
+    private fun letGo() { outgoing?.takeIf { it.released && (it.dial != Dial.SENT || it.over) }?.let { outgoing = null } }
 
     private fun ownership(call: Binding, provedAt: Long): Event? {
         if (call.released && provedAt >= call.lateUntil || call.answer != Answer.ACKED || !active(call)) return null

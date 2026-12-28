@@ -48,6 +48,12 @@ class FirmwareUpdate(
     /** For a call that asks for the line. [WAIT]: the module has not said yet whether it begins an update; ask again. */
     enum class Turn { GRANTED, WAIT, SUPPRESSED }
 
+    /** For a call from the phone, which does not wait. [UPDATING]: the module may already have begun an update. */
+    enum class Line { GRANTED, BUSY, UPDATING }
+
+    /** Whether the module of a channel can dial. [UNKNOWN]: it has not named its firmware there, or not properly. */
+    enum class Dialling { READY, UNKNOWN, OUTDATED }
+
     private enum class Stage {
         /** `fw_begin` waits for the writer's last check, and any call takes the line away. */
         RESERVED,
@@ -83,7 +89,7 @@ class FirmwareUpdate(
     }
 
     /** From the first ringing to the next idle. */
-    private class Ringing(var suppressed: Boolean) {
+    private class Ringing(var suppressed: String?) { // Why no bridge serves it, whatever ends meanwhile.
         var told = false
     }
 
@@ -93,6 +99,8 @@ class FirmwareUpdate(
     private val failures = mutableMapOf<String, Int>()
     private var restUntil = Long.MIN_VALUE
     private val bridges = mutableSetOf<Long>()
+    private var reverse: Long? = null // The one of them that serves a call from the phone.
+    private var reverseUntil: Long? = null // Its bridge may be closed or hang, so the end of its time is kept here.
     private var serving = 0
     private var phone = CallState.IDLE
     private var ringing: Ringing? = null
@@ -104,6 +112,7 @@ class FirmwareUpdate(
     private var running: RunningFirmware = RunningFirmware.Unknown // Of the module [chosen].
     private var view = View()
     private var wake = Long.MAX_VALUE // The earliest tick that has been asked for and has not come.
+    private var quietSince: Long? = null // Since when [probe] has seen no sign of a call.
     private val unapplied = mutableMapOf<Channel, Long>() // When the record came that the channel's reader is busy with.
 
     private inline fun <T> step(action: () -> T): T = synchronized(this) {
@@ -113,7 +122,8 @@ class FirmwareUpdate(
                 view = next
                 changed(next)
             }
-            listOfNotNull(attempt?.lookAt(), attempt?.channel?.lookAt(), latest?.lookAt()).filterNot(::heldBack).minOrNull()?.takeIf { it < wake }?.let {
+            val answers = listOfNotNull(attempt?.lookAt(), attempt?.channel?.lookAt(), latest?.lookAt()).filterNot(::heldBack)
+            (answers + listOfNotNull(reverseUntil)).minOrNull()?.takeIf { it < wake }?.let {
                 wake = it
                 wakeAt(it)
             }
@@ -135,32 +145,99 @@ class FirmwareUpdate(
     /** Every state of the phone, before any scenario hears of it. Repetitions change nothing. */
     fun phone(state: CallState) = step {
         phone = state
+        if (state != CallState.IDLE) quietSince = null
         if (state != CallState.IDLE && attempt?.stage == Stage.RESERVED) attempt = null
-        if (state == CallState.RINGING && ringing == null) ringing = Ringing(suppressed = attempt?.ready == true)
+        if (state == CallState.RINGING && ringing == null) {
+            ringing = Ringing(SUPPRESSED.takeIf { attempt?.ready == true } ?: REVERSED.takeIf { reverse != null })
+        }
         if (state == CallState.IDLE) {
-            ringing?.let { if (it.suppressed) missed(it) else if (attempt?.stage == Stage.BEGUN) undecided += it }
+            ringing?.let { if (it.suppressed != null) missed(it) else if (attempt?.stage == Stage.BEGUN) undecided += it }
             ringing = null
         }
     }
 
     private fun missed(call: Ringing) {
-        if (!call.told && serving > 0) record(Entry(null, RunStatus.SKIPPED, SUPPRESSED))
+        if (!call.told && serving > 0) record(Entry(null, RunStatus.SKIPPED, call.suppressed ?: SUPPRESSED))
     }
 
     /** Asks for the line for the bridge attempt [run]. After [Turn.SUPPRESSED] the caller tells the reason in its own row. */
     fun bridge(run: Long): Turn = step {
         val current = attempt
-        if (ringing?.suppressed == true || current?.ready == true) {
+        if (ringing?.suppressed != null || current?.ready == true) {
             ringing?.told = true
             return@step Turn.SUPPRESSED
         }
         if (current != null && current.stage != Stage.RESERVED) return@step Turn.WAIT
         attempt = null
+        quietSince = null
         bridges += run
         Turn.GRANTED
     }
 
-    fun bridgeOver(run: Long) = step { bridges -= run }
+    fun bridgeOver(run: Long) = step {
+        bridges -= run
+        if (reverse == run) {
+            reverse = null
+            reverseUntil = null
+        }
+    }
+
+    /** Asks for the line for a call from the phone, at once or not at all. [bridgeOver] gives it back; [owner] is no run's number. */
+    fun reserveReverse(owner: Long): Line = step {
+        val current = attempt
+        when {
+            bridges.isNotEmpty() || ringing != null || phone != CallState.IDLE -> Line.BUSY
+            current != null && current.stage != Stage.RESERVED -> Line.UPDATING
+            else -> {
+                attempt = null
+                quietSince = null
+                bridges += owner
+                reverse = owner
+                Line.GRANTED
+            }
+        }
+    }
+
+    /** The line is free at this time whatever becomes of its owner, who may still give it back earlier. An earlier limit stays. */
+    fun limitReverse(until: Long, owner: Long? = null) = step {
+        if (reverse != null && (owner == null || owner == reverse)) reverseUntil = minOf(until, reverseUntil ?: until)
+    }
+
+    /** [Channel.dialling] of the present channel. */
+    fun dialling(): Dialling = step { latest?.ability() ?: Dialling.UNKNOWN }
+
+    /** Whether the reverse bridge has kept this very call of the phone from the bridge. If so, the caller tells it in its own row. */
+    fun missedByReverse(): Boolean = step {
+        val call = ringing?.takeIf { it.suppressed == REVERSED } ?: return@step false
+        call.told = true
+        true
+    }
+
+    /**
+     * A channel that was opened during a call has no offer in its SETUP, so its module cannot name its firmware. After a second
+     * without any sign of a call such a channel is closed, once, for the next one to ask. To be called again and again;
+     * [calm] asks Android, so not under the lock, and [reconnect] only hands the closing over.
+     */
+    fun probe(module: String, now: Long, calm: () -> Boolean, reconnect: () -> Unit): Boolean {
+        if (!step { mayProbe(module) }) return false
+        if (!calm()) {
+            step { quietSince = null }
+            return false
+        }
+        return step {
+            if (!mayProbe(module)) return@step false
+            val since = quietSince ?: now.also { quietSince = it }
+            (now - since >= QUIET_MS).also {
+                if (it) {
+                    latest?.probed = true
+                    reconnect()
+                }
+            }
+        }
+    }
+
+    private fun mayProbe(module: String) = latest?.let { it.module == module && it.unasked() } == true && legacy != module &&
+        attempt == null && bridges.isEmpty() && ringing == null && phone == CallState.IDLE
 
     /** Why the connected module's firmware is no good for the bridge. */
     fun bridgeRefusal(): String? = step { compatibility().refusal(ModuleCompatibility.INCOMING_BRIDGE, latest?.version) }
@@ -214,6 +291,11 @@ class FirmwareUpdate(
     private fun passed(deadline: Long?, now: Long) = deadline != null && now >= deadline && !heldBack(deadline)
 
     private fun expire(now: Long) {
+        reverseUntil?.takeIf { now >= it }?.let {
+            bridges -= checkNotNull(reverse)
+            reverse = null
+            reverseUntil = null
+        }
         val current = attempt
         val channels = setOfNotNull(current?.channel, latest)
         channels.forEach { it.expireInfo(now) }
@@ -263,6 +345,8 @@ class FirmwareUpdate(
         private var running: FirmwareIdentity? = null // Only if it came in time.
         private var lastId = 0L
         private var busy = false
+        private var idle = false // As the module has said last.
+        internal var probed = false
         internal var closed = false
             private set
         private var closing = false // [close] has been called.
@@ -276,8 +360,23 @@ class FirmwareUpdate(
             // Nobody is asked to update a module that does not name its firmware: it cannot be updated from here.
             val update = table?.feature(ModuleCompatibility.FIRMWARE_UPDATE)?.takeIf { version != null }
                 ?.let { row -> table.refusal(row.id, version)?.let { Unavailable(row.nameRu, it) } }
-            return listOfNotNull(bridge, update)
+            val reverse = table?.feature(ModuleCompatibility.REVERSE_BRIDGE)?.takeIf { ability() == Dialling.OUTDATED }
+                ?.let { row -> table.refusal(row.id, version)?.let { Unavailable(row.nameRu, it) } }
+            return listOfNotNull(bridge, update, reverse)
         }
+
+        internal fun ability(): Dialling {
+            val table = compatibility()
+            return when {
+                closed || !known || table?.feature(ModuleCompatibility.REVERSE_BRIDGE) == null -> Dialling.UNKNOWN
+                version == null -> if (!extended && legacy == module) Dialling.OUTDATED else Dialling.UNKNOWN
+                table.refusal(ModuleCompatibility.REVERSE_BRIDGE, version) == null -> Dialling.READY
+                else -> Dialling.OUTDATED
+            }
+        }
+
+        /** Quiet, and without the offer although nobody knows that the module would refuse it. */
+        internal fun unasked() = known && idle && !extended && !closed && !probed
 
         internal fun closeBy(time: Long) { closeBy = minOf(closeBy, time) }
 
@@ -323,8 +422,13 @@ class FirmwareUpdate(
         /** Between [received] and [applied]. */
         fun applying(): Boolean = step { this in unapplied }
 
+        fun dialling(): Dialling = step { ability() }
+
         /** After every `call`. [idle]: neither a call nor SCO. */
-        fun called(idle: Boolean) = step { if (idle) busy = false }
+        fun called(idle: Boolean) = step {
+            this.idle = idle
+            if (idle) busy = false else quietSince = null
+        }
 
         /** What to send now, once the writer is free. [calm]: neither the phone, the module nor the link has a call to do with. */
         fun next(now: Long, calm: () -> Boolean): Request? {
@@ -445,7 +549,7 @@ class FirmwareUpdate(
                     current.stage = Stage.SENDING
                     current.within(at, REPLY_MS)
                     current.ready = true
-                    ringing?.suppressed = true
+                    ringing?.suppressed = SUPPRESSED
                     tell(current, "Начато обновление прошивки модуля: ${current.source.version} → ${current.image.identity.version}.")
                     undecided.forEach(::missed)
                     undecided.clear()
@@ -518,6 +622,7 @@ class FirmwareUpdate(
 
     companion object {
         const val SUPPRESSED = "Входящий звонок не обслужен мостом: обновляется прошивка модуля."
+        const val REVERSED = "Входящий GSM-вызов не обслужен: идёт обратный мост."
         const val BROKEN_IMAGE = "Не удалось прочитать образ прошивки модуля из Robby."
         const val RESTARTED = "Обновление прошивки модуля прервано перезапуском Robby"
         private const val NAMELESS = "Модуль не сообщил правильные данные о своей прошивке. На этом подключении она не обновляется."
@@ -541,6 +646,7 @@ class FirmwareUpdate(
         private const val MODULE_CLOSES_MS = 2_000L
         private const val RELEASE_MS = 5_000L
         private const val REST_MS = 5_000L
+        private const val QUIET_MS = 1_000L
         private const val MAX_FAILURES = 3
         private const val MAX_ID = 0xffff_ffffL
     }

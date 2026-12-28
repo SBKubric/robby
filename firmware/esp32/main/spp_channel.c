@@ -135,7 +135,7 @@ static bool online(void *ctx) { (void)ctx; return radio_online(link.epoch); }
 static void command(void *ctx, const wire_frame_t *frame, uint64_t now)
 {
     (void)ctx;
-    if (frame->type >= W_FW_QUERY) {
+    if (wire_firmware(frame->type)) {
         if (!update || !spp_firmware_alive()) { channel.reject_command = true; return; }
         if (frame->type == W_FW_QUERY) {
             if (!link.call_handed || link.query_pending || update->queried) {
@@ -143,6 +143,11 @@ static void command(void *ctx, const wire_frame_t *frame, uint64_t now)
             }
             link.query_pending = link.proof = true;
         } else if (!fw_request(update,frame,link.arrived_us)) channel.reject_command = true;
+        return;
+    }
+    if (wire_reverse(frame->type) || wire_outgoing_sid(frame->sid)) {
+        if (!channel.ota || !update || !update->informed || !spp_firmware_alive() ||
+            !radio_reverse_command(link.epoch,frame,now)) channel.reject_command=true;
         return;
     }
     if (frame->type == W_PING && boot && !boot->proved && spp_firmware_alive()) link.proof = true;

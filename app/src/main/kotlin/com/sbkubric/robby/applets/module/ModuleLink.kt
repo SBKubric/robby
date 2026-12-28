@@ -66,6 +66,8 @@ internal class ModuleLink(
     private val phoneCalm: () -> Boolean = { false },
     /** Whether the bridge that owns this channel may still begin an update. Asked under a lock: it must not wait. */
     private val mayUpdate: () -> Boolean = { false },
+    /** Whether the owner still wants this number dialled. Asked by the writer right before `dial` leaves. */
+    private val mayDial: (Long) -> Boolean = { false },
 ) : AutoCloseable {
     private sealed interface Signal {
         /** A line of the handshake, not parsed yet. */
@@ -118,6 +120,9 @@ internal class ModuleLink(
     private var writing = false
     private var soundInWork: ByteArray? = null
     private var callStateKnown = false
+    private val undelivered = ArrayDeque<Long>() // When the lines came that the owner has not heard of yet.
+    private var served = false // Under the lock of [undelivered].
+    private var orderly = true // Every signal so far made sense, and the owner has taken it.
     private var publishedSco: Long? = null
     private var publishedAudio: Long? = null
     private var counters: BridgeAudioCounters? = null // For publishedAudio.
@@ -125,6 +130,22 @@ internal class ModuleLink(
 
     fun bind(callId: Long, phoneIdle: Long = Long.MIN_VALUE): Boolean =
         !stateUpdatePending() && calls.bind(callId, phoneIdle)
+
+    /** Takes the line of this channel for a call from the phone: its `sid`, or null if the line is not certainly free. */
+    fun bindOutgoing(): Long? = if (stateUpdatePending()) null else calls.bindOutgoing()
+
+    /** By everything that has come, the module has neither a call nor SCO, and nobody has anything to do with one. */
+    fun quiet(): Boolean = calls.quiet() && !stateUpdatePending()
+
+    /** Whether a line that came before this deadline has not been handed on yet. Never after the end of [serve]. */
+    fun holdsBack(deadline: Long): Boolean = synchronized(undelivered) { !served && undelivered.any { it < deadline } }
+
+    /** The clock is read under the lock: a line either has come after a deadline or is seen by [holdsBack]. */
+    private fun arrived(record: ModuleRecord): Long = synchronized(undelivered) {
+        (firmware?.received(clock) ?: clock()).also { if (record.type == ModuleChannel.LINE) undelivered.add(it) }
+    }
+
+    private fun delivered(at: Long) { synchronized(undelivered) { undelivered.remove(at) } }
 
     fun release(callId: Long) = calls.release(callId)
 
@@ -165,8 +186,8 @@ internal class ModuleLink(
                 try {
                     run(wire)
                 } finally {
-                    // An answer to the update may have come before the end, and the reader still needs the keys for it.
-                    if (firmware?.listening() == true) reader?.join(READER_LIMIT_MS)
+                    // An answer to the update or the end of a call may have come before the end, and the reader still needs the keys.
+                    if (firmware?.listening() == true || calls.awaitsEnd()) reader?.join(READER_LIMIT_MS)
                     while (firmware?.applying() == true) reader?.join(10)
                 }
             }
@@ -184,13 +205,17 @@ internal class ModuleLink(
             end(ModuleClosure.FAULT)
             writer?.interrupt() // The end may have come before the writer was known.
             if (reader == null) firmware?.closed(clock())
+            if (orderly) runCatching { receiveLastWords() }
             runCatching { onClosed(checkNotNull(ended.get())) }
+            calls.abandonDial()
+            calls.verdict()?.let { runCatching { onEvent(it) } }
             calls.lost()?.let { runCatching { onEvent(it) } }
             runCatching { publishMedia() }
             if (hfp) {
                 hfp = false
                 runCatching { onReady(false) }
             }
+            synchronized(undelivered) { served = true }
             signals.clear()
             commands.clear()
             runCatching { keepAwake(false) }
@@ -209,10 +234,11 @@ internal class ModuleLink(
             signals.add(Signal.Line(ModuleChannel.checkLine(record.body)))
         }
         val wire = session.get() ?: return
-        // After the end only the module's answers to an update still matter: what has come of them is read to the last.
-        while (ended.get() == null || firmware?.listening() == true) {
+        // After the end only the module's answers to an update and the end of a call from the phone still matter: what has come of
+        // them is read to the last.
+        while (ended.get() == null || firmware?.listening() == true || calls.awaitsEnd()) {
             val record = ModuleChannel.FROM_MODULE.read(source) ?: return
-            val at = firmware?.received(clock) ?: clock()
+            val at = arrived(record)
             val signal = try {
                 if (at >= readDeadline) return end(silence())
                 when (record.type) {
@@ -229,7 +255,7 @@ internal class ModuleLink(
             } finally {
                 firmware?.applied()
             }
-            if (signal is Signal.Control) calls.heard(signal.frame)
+            if (signal is Signal.Control) calls.heard(signal.frame) else if (signal == Signal.Wake) delivered(at)
             heardAt = at
             if (signals.size >= MAX_UNREAD) return end(ModuleClosure.QUEUE_FULL)
             signals.add(signal)
@@ -360,7 +386,7 @@ internal class ModuleLink(
             if (!writing && !stateUpdatePending()) sendAudio(wire)
 
             poll(minOf(audio.wakeAt(writerFree = !writing), if (writing) writeDeadline else pingAt, readDeadline, initialStateDeadline))
-                ?.takeIf { usable() }?.let(::receive)
+                ?.takeIf { usable() || it.isLastWord }?.let(::receive)
         }
     }
 
@@ -395,10 +421,12 @@ internal class ModuleLink(
     }
 
     private fun receive(signal: Signal) {
+        orderly = false
         when (signal) {
             is Signal.Control -> {
                 if (signal.at >= initialStateDeadline) stop(ModuleClosure.NO_CALL_STATE)
                 receive(signal.frame, signal.at)
+                delivered(signal.at)
             }
             is Signal.Audio -> {
                 val frame = signal.frame
@@ -415,6 +443,17 @@ internal class ModuleLink(
             is Signal.Line, Signal.Wake -> Unit
         }
         publishMedia()
+        orderly = true
+    }
+
+    private val Signal.isLastWord get() = this is Signal.Control && frame.type == ModuleControlType.DIAL_STATE
+
+    /** What the module has said of a call from the phone before the channel ended comes before that end, however late it is. */
+    private fun receiveLastWords() {
+        while (true) {
+            val signal = signals.poll() ?: return
+            if (signal.isLastWord) receive(signal)
+        }
     }
 
     private fun receive(frame: ModuleControlFrame, at: Long) {
@@ -431,6 +470,10 @@ internal class ModuleLink(
             ModuleControlType.ACK, ModuleControlType.ERROR -> calls.reply(frame, at).let { reply ->
                 reply.event?.let(onEvent)
                 reply.audioRejected?.let { onAudioStarted(it, false) }
+            }
+            ModuleControlType.DIAL_STATE -> {
+                calls.verdict()?.let(onEvent) // The module may be faster than our own writer's word.
+                calls.dialState(frame, at)?.let(onEvent)
             }
             ModuleControlType.PING -> Unit
             else -> stop(ModuleClosure.BAD_DATA)
@@ -468,7 +511,11 @@ internal class ModuleLink(
             if (decision.wait) return // Nothing else can be asked for meanwhile: there is no bridge.
             commands.remove()
             val command = decision.command
-            if (command?.type == ModuleControlType.HANGUP) {
+            if (command?.type == ModuleControlType.DIAL) {
+                sendDial(wire, command)
+            } else if (command?.type == ModuleControlType.DIAL_CANCEL) {
+                sendDialEnd(wire, command)
+            } else if (command?.type == ModuleControlType.HANGUP) {
                 sendHangup(wire, command)
             } else if (command != null) {
                 val line = wire.encodeControl(command.type, command.sid, command.body)
@@ -492,6 +539,32 @@ internal class ModuleLink(
             record = { ModuleChannel.line(wire.encodeControl(command.type, command.sid, command.body)) },
         )
         if (!withdrawn(command)) hand(job) else if (!job.unneeded()) stop(ModuleClosure.REVOKED)
+    }
+
+    /** Like a hangup and `fw_begin`: a number that is withdrawn in time uses up nothing and costs nothing. */
+    private fun sendDial(wire: ModuleWireSession, command: ModuleCalls.Command) = hand(Job(
+        permitted = {
+            val wanted = mayDial(command.sid) // It takes a while, so what has been read meanwhile comes after it.
+            calls.dialLeaves(command, wanted && signals.none { it is Signal.Control && busy(it.frame) })
+        },
+        unneeded = { true },
+        record = { ModuleChannel.line(wire.encodeControl(command.type, command.sid, command.body)) },
+    ))
+
+    private fun busy(report: ModuleControlFrame): Boolean = when (report.type) {
+        ModuleControlType.HFP -> report.payload.firstOrNull() != 1.toByte()
+        ModuleControlType.CALL -> report.payload.size < 6 || report.payload[0] != 0.toByte() || report.payload[5] != 0.toByte()
+        else -> false
+    }
+
+    /** `hangup` if the module has given a token by then, `dial_cancel` otherwise. */
+    private fun sendDialEnd(wire: ModuleWireSession, command: ModuleCalls.Command) {
+        var end: ModuleCalls.Command? = null
+        hand(Job(
+            permitted = { mayHangup() && calls.endLeaves(command.sid).also { end = it } != null },
+            unneeded = { calls.endLeaves(command.sid) == null },
+            record = { checkNotNull(end).let { ModuleChannel.line(wire.encodeControl(it.type, it.sid, it.body)) } },
+        ))
     }
 
     /** Right before a line is encoded: a line takes the time of a write, and there may be a whole queue of them. */
@@ -551,6 +624,7 @@ internal class ModuleLink(
 
     private fun written() {
         writing = false
+        calls.verdict()?.let(onEvent)
         soundInWork?.let { pcm ->
             for (from in pcm.indices step PCM_BYTES) counters?.frameToModule(pcm.copyOfRange(from, from + PCM_BYTES))
         }
@@ -570,7 +644,7 @@ internal class ModuleLink(
         }
         if (media.audioId != publishedAudio) {
             publishedAudio?.let {
-                audio.stop()
+                if (media.pausedId == it) audio.pause() else audio.stop()
                 onAudioStarted(it, false)
             }
             publishedAudio = media.audioId

@@ -20,6 +20,7 @@
     X(cind, 4) X(ccwa, 0) X(btrh, 1) X(ring, 0) X(clip, 0) X(clcc, 4) \
     X(at_response, 2) X(sco, 2) X(policy, 3) X(op, 2) X(op_expired, 3) \
     X(cmd, 3) X(reply, 2) X(fault, 1) X(drop_hfp, 1) X(drop_spp, 1) \
+    X(reverse_state, 2) X(reverse_repair, 1) \
     X(audio_stats, 7) X(audio_peak, 2) X(audio_rtt, 4) X(audio_playout, 4) X(lost, 1) X(acl_mode, 2) \
     ROBBY_RF_LAB_TAGS(X)
 

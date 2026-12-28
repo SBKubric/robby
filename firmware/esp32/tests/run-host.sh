@@ -22,6 +22,9 @@ done
     tests/channel_test.c main/channel.c main/wire.c main/rec.c main/setup.c main/ulaw.c \
     build-host/mbedtls/library/libmbedcrypto.a -o build-host/channel_trace_test
 build-host/channel_trace_test
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main -I "$mbed/include" \
+    tests/reverse_call_test.c main/reverse_call.c build-host/mbedtls/library/libmbedcrypto.a -o build-host/reverse_call_test
+build-host/reverse_call_test
 for test in firmware_update firmware_boot; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main -I "$mbed/include" \
         "tests/${test}_test.c" main/firmware_update.c main/wire.c build-host/mbedtls/library/libmbedcrypto.a \

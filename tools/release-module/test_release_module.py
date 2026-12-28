@@ -130,7 +130,8 @@ class CompatibilityTest(ReleaseTest):
         features = release.read_compatibility(release.COMPATIBILITY.read_bytes())
         self.assertEqual([(feature['id'], feature['nameRu']) for feature in features],
                          [('incoming_bridge', 'Мост входящих звонков'),
-                          ('firmware_update', 'Обновление прошивки из Robby')])
+                          ('firmware_update', 'Обновление прошивки из Robby'),
+                          ('reverse_bridge', 'Обратный мост')])
         table = self.run_quiet('table')
         for feature in features:
             self.assertRegex(table, rf'(?m)^\| {feature["nameRu"]} \| {feature["minFirmware"]}[ (]')

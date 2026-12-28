@@ -1,6 +1,8 @@
 package com.sbkubric.robby.applets.bridge
 
 import com.sbkubric.robby.applets.module.ModuleClosure
+import com.sbkubric.robby.core.bridge.ReverseOutcome
+import com.sbkubric.robby.core.bridge.ReverseSession
 import com.sbkubric.robby.core.engine.Event
 import com.sbkubric.robby.core.engine.LiveActionPort
 import com.sbkubric.robby.core.engine.LiveStart
@@ -157,8 +159,10 @@ internal class CallRuntime(
 
     @Synchronized
     override fun tryStart(event: Event, run: Run): LiveStart {
-        val pair = active?.takeIf { it.first === settings.value }
-            ?: return LiveStart.Rejected("Мост звонка выключен или ещё не готов.")
+        val pair = active?.takeIf { it.first === settings.value } ?: return LiveStart.Rejected(
+            event.liveSip?.let { ReverseSession.refusal(it, settings.value?.dialRules?.normalize(it.number), ReverseOutcome.OFF) }
+                ?: "Мост звонка выключен или ещё не готов.",
+        )
         return pair.second.tryStart(event, run)
     }
 

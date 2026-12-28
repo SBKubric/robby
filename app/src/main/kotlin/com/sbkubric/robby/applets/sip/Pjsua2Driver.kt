@@ -48,11 +48,13 @@ internal class Pjsua2Driver : SipDriver {
     private var endpoint: Endpoint? = null
     private var created = false
     private var account: Account? = null
-    private val calls = ConcurrentHashMap<String, Outgoing>() // Changed by the owner only; read by canCarrySound().
+    private val calls = ConcurrentHashMap<String, Leg>() // Changed by the owner only; read by canCarrySound() and isAlive().
+    /** INVITEs that have come so far: the mark of the next one. */
+    private var received = 0L
     // Native callbacks defer management/deletion until the owner returns from PJSUA2.
     private val callbacks = ConcurrentLinkedQueue<() -> Unit>()
     private val notices = mutableListOf<Notice>()
-    private val registration = Pjsua2Registration { notices += Notice.Registration(it) }
+    private val registration = Pjsua2Registration(::unbind) { notices += Notice.Registration(it) }
     private var route: Route? = null
 
     override fun start(config: SipConfig) {
@@ -157,7 +159,7 @@ internal class Pjsua2Driver : SipDriver {
     override fun invite(token: String, recipient: String) {
         drainCallbacks()
         check(registration.ready) { "Registration transport unavailable" }
-        val call = Outgoing(checkNotNull(account), token)
+        val call = Leg(checkNotNull(account), token)
         calls[token] = call
         val op = CallOpParam(true)
         try {
@@ -175,6 +177,40 @@ internal class Pjsua2Driver : SipDriver {
         val call = calls[token]?.takeIf { !it.ended && it.id >= 0 } ?: return
         val op = CallOpParam()
         try { call.hangup(op) } finally { op.delete() }
+    }
+
+    override fun answer(token: String, status: Int): Boolean {
+        drainCallbacks()
+        val call = calls[token]?.takeIf { it.incoming && !it.ended && it.id >= 0 } ?: return false
+        // 180 and 200 go only to the caller whom the current registration's connection has brought.
+        if (status < PJSIP_SC_MULTIPLE_CHOICES && (call.unbound || call.carrier?.let(registration::isCurrent) != true)) return false
+        val op = CallOpParam(status < PJSIP_SC_MULTIPLE_CHOICES)
+        return try {
+            op.statusCode = status
+            if (status < PJSIP_SC_MULTIPLE_CHOICES) {
+                op.opt.apply { audioCount = 1; videoCount = 0; textCount = 0 }
+                call.answer(op)
+            } else {
+                call.hangup(op) // Before a final answer of ours this is the refusal with that status.
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally { op.delete() }
+    }
+
+    override fun isAlive(token: String): Boolean = calls[token]?.let { it.incoming && !it.ended && !it.unbound } == true
+
+    /**
+     * The registration's connection is not what it was: the calls that it has brought are nobody's from this moment,
+     * though the stack still has them. Their owner is told once and lets them go.
+     */
+    private fun unbind() {
+        for (call in calls.values) {
+            if (!call.incoming || call.unbound || call.carrier == null) continue
+            call.unbound = true
+            notices += Notice.Unbound(call.token)
+        }
     }
 
     override fun poll(): List<Notice> {
@@ -243,7 +279,7 @@ internal class Pjsua2Driver : SipDriver {
         }
     }
 
-    private fun linkRoute(path: Route, call: Outgoing, spec: Pjsua2AudioStream, now: Long) {
+    private fun linkRoute(path: Route, call: Leg, spec: Pjsua2AudioStream, now: Long) {
         path.pcm.pause()
         try {
             path.removePort()
@@ -329,21 +365,49 @@ internal class Pjsua2Driver : SipDriver {
         }
 
         override fun onIncomingCall(prm: OnIncomingCallParam) {
-            val rejected = Call(this, prm.callId)
-            val op = CallOpParam()
+            // The mark of this INVITE. The stack's slot number is reused, and the SIP Call-ID is the caller's to choose.
+            val token = SipAdapter.RECEIVED_PREFIX + ++received
+            val call = Leg(this, token, prm.callId)
+            calls[token] = call
+            // Who calls, the number asked for and where the packet came from are copied out here and now;
+            // the message itself, its body and the native data are not kept.
+            var invite = SipInvite.UNREADABLE
+            var source: String? = null
             try {
-                op.statusCode = PJSIP_SC_FORBIDDEN
-                rejected.hangup(op)
+                val rdata = prm.rdata
+                invite = SipInvite.read(rdata.wholeMsg, DOMAIN)
+                source = rdata.srcAddress
             } catch (_: Exception) {
-                // No answer path. Deleting the owner also releases the call if still active.
-            } finally {
-                op.delete()
-                callbacks.add { rejected.delete() }
+                // Nobody, then: the owner refuses the call.
+            }
+            callbacks.add {
+                // After every change of the connections that the stack reported before this INVITE.
+                call.carrier = registration.carrier(source)
+                notices += Notice.Incoming(token, invite, call.carrier != null)
             }
         }
     }
 
-    private inner class Outgoing(account: Account, val token: String) : Call(account) {
+    /** A call of either direction: its state, its sound and its end are the same. */
+    private inner class Leg : Call {
+        val token: String
+        /** A call that came to Robby, not one that it rings out. */
+        val incoming: Boolean
+        /** The registration's connection that brought an incoming call, if it did; the owner thread only. */
+        var carrier: Pjsua2Registration.Carrier? = null
+        /** That connection is the registration's no more. Set by the owner thread, read by any, never unset. */
+        @Volatile var unbound = false
+
+        constructor(account: Account, token: String) : super(account) {
+            this.token = token
+            incoming = false
+        }
+
+        constructor(account: Account, token: String, callId: Int) : super(account, callId) {
+            this.token = token
+            incoming = true
+        }
+
         var confirmed = false
             private set
         val media = Pjsua2MediaState(RENEGOTIATION_NS)

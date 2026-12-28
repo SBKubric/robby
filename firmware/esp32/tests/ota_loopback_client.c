@@ -113,7 +113,10 @@ static void want_restart(void) { restart_wanted=true; }
 // --- Answers to the peer ---------------------------------------------------------------------------------------------
 
 static unsigned seen_writes, seen_spp, seen_hfp, seen_queries, seen_answers;
+static uint32_t next_handle;
 static bool talking; // The phone's call: answered, not just ringing.
+static bool (*dialling_phone)(void); // Set by reverse_loopback_client.c, like the next one.
+static bool (*more_commands)(char, uint32_t);
 
 static void answer(uint8_t type, const void *bytes, uint32_t n)
 {
@@ -155,13 +158,15 @@ static bool react(void)
         return true;
     }
     if (seen_spp!=spp_disconnects) {
-        assert(++seen_spp==spp_disconnects && link.closing);
+        assert(++seen_spp==spp_disconnects);
         answer('X',"M",1);
-        esp_spp_cb_param_t e={.close={.handle=link.closing}};
+        // Without a link of its own it is a channel that has been turned away.
+        esp_spp_cb_param_t e={.close={.handle=link.closing ? link.closing : next_handle}};
         spp_post(ESP_SPP_CLOSE_EVT,&e);
         return true;
     }
-    if (seen_queries!=queries) {
+    if (dialling_phone && dialling_phone()) return true;
+    if (seen_queries!=queries && !(dialling_phone && reverse_busy(&r.rev))) {
         assert(++seen_queries==queries);
         clcc(2,talking ? ESP_HF_CURRENT_CALL_STATUS_ACTIVE : ESP_HF_CURRENT_CALL_STATUS_INCOMING);
         at_response(ESP_HF_AT_RESPONSE_CODE_OK);
@@ -226,7 +231,6 @@ int main(int argc, char **argv)
     img[0]=IMG_VALID; // As the bootloader leaves the image installed over UART.
     power_on();
     static uint8_t bytes[4+WIRE_LINE];
-    uint32_t next_handle=0;
     for (;;) {
         input(bytes,5);
         char op=bytes[0];
@@ -286,7 +290,7 @@ int main(int argc, char **argv)
             answer('R',text,n);
             break;
         }
-        default: assert(false);
+        default: assert(more_commands && more_commands(op,arg));
         }
         settle();
         answer('.',NULL,0);

@@ -25,7 +25,7 @@ import kotlin.concurrent.withLock
  * The same module behind the app's own link: ModuleLink, ModuleCalls and ChannelLife with their threads. Only the clock
  * and the socket are fixtures. The clock stands still unless a case moves it, so a slow machine misses no deadline.
  */
-private class AppSide(val module: Module, image: FirmwareImage?) {
+internal class AppSide(val module: Module, image: FirmwareImage?) {
     private val lock = ReentrantLock() // Of the module and of what has come from it.
     private val more = lock.newCondition()
     private val clock = AtomicLong(1_000)
@@ -46,6 +46,10 @@ private class AppSide(val module: Module, image: FirmwareImage?) {
     /** One channel of the link over one connection of the socket. */
     inner class Channel {
         val events = CopyOnWriteArrayList<BridgeEvent>()
+        @Volatile var sound = false
+            private set
+        /** Takes the place of the module for the next record that leaves. */
+        @Volatile var instead: (() -> List<Event>)? = null
         /** The module's last records and the end of the channel have come in one piece. */
         @Volatile var endedAtOnce = false
         /** The bytes that come together with the restart of the module are lost on their way. */
@@ -93,7 +97,8 @@ private class AppSide(val module: Module, image: FirmwareImage?) {
                 lock.withLock {
                     if (localEnd || remoteEnd) throw IOException("Socket closed")
                     beforeWrite()
-                    take(module.ask('D', length, bytes.copyOfRange(offset, offset + length)))
+                    val other = instead.also { instead = null }
+                    take(if (other != null) other() else module.ask('D', length, bytes.copyOfRange(offset, offset + length)))
                 }
             }
         }
@@ -104,6 +109,7 @@ private class AppSide(val module: Module, image: FirmwareImage?) {
             trusted = { !inHand }, window = 9, maxWaitMillis = 2,
             firmware = updates.open(MODULE, updates.offers(MODULE) { true }, clock.get()),
             phoneCalm = { phone == CallState.IDLE }, mayUpdate = { true },
+            mayDial = { true }, onAudioStarted = { _, started -> sound = started },
         )
 
         fun start() = thread(isDaemon = true) {
@@ -214,7 +220,15 @@ private class AppSide(val module: Module, image: FirmwareImage?) {
         }
     }
 
-    fun report(name: String) = checkNotNull(lock.withLock { module.report() }[name]) { "No $name in the report" }
+    val now: Long get() = clock.get()
+
+    fun tell(command: Char, argument: Int = 0) = lock.withLock {
+        val events = module.ask(command, argument)
+        current?.take(events) ?: same("Without a channel", 0, events.size)
+    }
+
+    fun report(name: String, command: Char = 'R') =
+        checkNotNull(lock.withLock { module.report(command) }[name]) { "No $name in the report" }
     fun rows(start: String) = entries.count { it.text.startsWith(start) }
     fun awaitRow(start: String, count: Int = 1) = await("«$start»") { rows(start) >= count }
 

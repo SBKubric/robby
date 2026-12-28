@@ -9,6 +9,7 @@ class ModuleCompatibility private constructor(val features: List<Feature>) {
     companion object {
         const val INCOMING_BRIDGE = "incoming_bridge"
         const val FIRMWARE_UPDATE = "firmware_update"
+        const val REVERSE_BRIDGE = "reverse_bridge"
         const val MAX_BYTES = 65_536
 
         /** Null: the table cannot be trusted, so no feature that it governs may be used. */

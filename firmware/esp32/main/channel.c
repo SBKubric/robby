@@ -242,7 +242,9 @@ static bool send_control(channel_t *c, uint64_t now, bool can_write)
     if (can_write) {
         channel_line_t msg;
         if (c->ops->line(c->ctx, &msg)) {
-            if (msg.type >= W_FW_QUERY && !c->ota) { channel_close(c, CH_PROTOCOL); return true; }
+            if ((wire_firmware(msg.type) || wire_reverse(msg.type)) && !c->ota) {
+                channel_close(c, CH_PROTOCOL); return true;
+            }
             char *line = (char *)c->tx+REC_HEADER;
             size_t n = wire_write(&c->wire, msg.type, msg.sid, msg.body, msg.len, line, sizeof c->tx-REC_HEADER);
             if (submit(c, CH_LINE, (uint8_t *)line, n, now)) c->tx_line = msg.type;

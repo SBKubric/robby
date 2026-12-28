@@ -49,25 +49,34 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sbkubric.robby.R
 import com.sbkubric.robby.applets.AppletPermissions
 import com.sbkubric.robby.applets.bridge.BridgeRecipients
+import com.sbkubric.robby.applets.bridge.DialPreview
+import com.sbkubric.robby.applets.bridge.preview
 import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applet.ParamKind
 import com.sbkubric.robby.core.applet.ParamSpec
 import com.sbkubric.robby.core.applet.ParamValues
 import com.sbkubric.robby.core.applets.ExternalModuleApplet
 import com.sbkubric.robby.core.applets.SystemApplet
+import com.sbkubric.robby.core.bridge.DialRules
 import com.sbkubric.robby.core.scenario.Scenario
+import com.sbkubric.robby.core.scenario.ScenarioDraft
 import com.sbkubric.robby.core.scenario.ScenarioProblem
 import com.sbkubric.robby.core.scenario.liveTriggerId
 import com.sbkubric.robby.core.template.CommonVariables
+import com.sbkubric.robby.core.template.Template
 import com.sbkubric.robby.ui.BackTopBar
 import com.sbkubric.robby.ui.appContainer
 import com.sbkubric.robby.ui.cooldownLabel
+import com.sbkubric.robby.ui.settings.CallError
 import com.sbkubric.robby.ui.settings.CallRecipientsField
 import java.time.DayOfWeek
 
-/** One form «Когда / Если / То» and the scenario's «Пауза». */
+/**
+ * One form «Когда / Если / То» and the scenario's «Пауза». [reverseBridge]: a new form opens filled with the reverse
+ * bridge's scenario, as if the owner had pressed the suggestion.
+ */
 @Composable
-fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
+fun EditorScreen(scenarioId: String?, onBack: () -> Unit, reverseBridge: Boolean = false) {
     val container = appContainer()
     val catalog = container.catalog
     val vm = viewModel {
@@ -87,6 +96,10 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
     val canSaveBridge = draft.actions.filter { it.id == ExternalModuleApplet.BRIDGE }.all {
         callRecipients.resolve(it.params[ExternalModuleApplet.RECIPIENTS].orEmpty()).isNotEmpty()
     }
+    // The reverse bridge is suggested only to an owner who has let some account call through the server phone.
+    val mayCallViaSim = sipAccounts.any { it.canCallViaSim }
+    val suggestion = remember(catalog) { reverseBridgeSuggestion(catalog) }
+    LaunchedEffect(Unit) { if (reverseBridge) suggestion?.let(vm::fill) }
 
     var picker by rememberSaveable { mutableStateOf<PickerKind?>(null) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
@@ -132,6 +145,19 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (vm.problems.isNotEmpty()) Problems(vm.problems, catalog, draft.trigger?.id)
+
+            if (vm.isNew && mayCallViaSim && suggestion != null && draft == ScenarioDraft()) {
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.calls_suggestion_title), style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.calls_suggestion_text), style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = { vm.fill(suggestion) }) { Text(stringResource(R.string.calls_suggestion_fill)) }
+                    }
+                }
+            }
+            if (vm.isNew && !draft.enabled) {
+                Text(stringResource(R.string.calls_suggestion_off), style = MaterialTheme.typography.bodySmall)
+            }
 
             OutlinedTextField(
                 value = draft.name,
@@ -209,6 +235,9 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
                         } else {
                             ParamField(param, value, variables) { vm.setActionParam(index, param.key, it) }
                         }
+                    }
+                    if (action.id == ExternalModuleApplet.DIAL) {
+                        DialHint(action.params[ExternalModuleApplet.NUMBER].orEmpty(), mayCallViaSim, callSettings?.dialRules ?: DialRules())
                     }
                     val missing = remember(action.id, permissionCheck) { AppletPermissions.missing(context, action.id) }
                     if (missing.isNotEmpty()) {
@@ -298,6 +327,22 @@ fun EditorScreen(scenarioId: String?, onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.editor_cancel)) } },
         )
+    }
+}
+
+/**
+ * Under «Позвонить с SIM»: who may call, and what the number rules of the call settings say about the number.
+ * A number with variables is only known at the moment of the call; a fixed one is shown as it would be dialled.
+ */
+@Composable
+private fun DialHint(number: String, mayCallViaSim: Boolean, rules: DialRules) {
+    if (!mayCallViaSim) CallError(R.string.calls_dial_nobody)
+    val preview = if (Template.variablesIn(number).isEmpty()) rules.preview(number) else DialPreview.Empty
+    when (preview) {
+        DialPreview.Empty -> Text(stringResource(R.string.calls_dial_checked_later), style = MaterialTheme.typography.bodySmall)
+        DialPreview.NotANumber -> CallError(R.string.calls_rules_preview_invalid)
+        is DialPreview.Allowed -> Text(stringResource(R.string.calls_rules_preview_allowed, preview.number), style = MaterialTheme.typography.bodySmall)
+        is DialPreview.Denied -> Text(stringResource(R.string.calls_rules_preview_denied, preview.number), color = MaterialTheme.colorScheme.error)
     }
 }
 

@@ -15,6 +15,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +36,7 @@ import com.sbkubric.robby.ui.editor.EditorScreen
 import com.sbkubric.robby.ui.scenarios.ScenariosScreen
 import com.sbkubric.robby.ui.settings.ActiveAppletsScreen
 import com.sbkubric.robby.ui.settings.ActivityLogScreen
+import com.sbkubric.robby.ui.settings.LocalReverseBridgeScenario
 import com.sbkubric.robby.ui.settings.SettingsScreen
 import com.sbkubric.robby.ui.settings.rememberPhoneChecks
 import com.sbkubric.robby.ui.telegram.TelegramSetupScreen
@@ -43,7 +45,8 @@ import kotlinx.serialization.Serializable
 
 /** Screens; navigation-compose scopes each one's ViewModel to its back stack entry. */
 @Serializable private data object HomeRoute
-@Serializable private data class EditorRoute(val scenarioId: String? = null)
+/** [reverseBridge]: a new scenario whose form opens filled with the reverse bridge's suggestion. */
+@Serializable private data class EditorRoute(val scenarioId: String? = null, val reverseBridge: Boolean = false)
 @Serializable private data object ActiveAppletsRoute
 @Serializable private data object TelegramSetupRoute
 @Serializable private data object ActivityLogRoute
@@ -62,9 +65,15 @@ fun RobbyApp() {
                     onOpenLog = { nav.navigate(ActivityLogRoute) },
                 )
             }
-            composable<EditorRoute> { entry -> EditorScreen(entry.toRoute<EditorRoute>().scenarioId, onBack = back) }
+            composable<EditorRoute> { entry ->
+                val route = entry.toRoute<EditorRoute>()
+                EditorScreen(route.scenarioId, onBack = back, reverseBridge = route.reverseBridge)
+            }
             composable<ActiveAppletsRoute> {
-                ActiveAppletsScreen(onBack = back, onSetupTelegram = { nav.navigate(TelegramSetupRoute) })
+                // The call settings live inside this screen: they offer the reverse bridge's scenario through this.
+                CompositionLocalProvider(LocalReverseBridgeScenario provides { nav.navigate(EditorRoute(reverseBridge = true)) }) {
+                    ActiveAppletsScreen(onBack = back, onSetupTelegram = { nav.navigate(TelegramSetupRoute) })
+                }
             }
             composable<TelegramSetupRoute> { TelegramSetupScreen(onBack = back) }
             composable<ActivityLogRoute> { ActivityLogScreen(onBack = back) }

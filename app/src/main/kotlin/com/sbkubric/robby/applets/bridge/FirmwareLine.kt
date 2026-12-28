@@ -53,8 +53,8 @@ internal class BridgeUpdates(
     }
 }
 
-/** The scenario's own row for a call that an update has kept from the bridge; there is no second one. */
-internal fun notServed(run: Run): Run = run.copy(status = RunStatus.SKIPPED, message = FirmwareUpdate.SUPPRESSED)
+/** The scenario's own row for a call that an update or a call from the phone has kept from the bridge; there is no second one. */
+internal fun notServed(run: Run, why: String = FirmwareUpdate.SUPPRESSED): Run = run.copy(status = RunStatus.SKIPPED, message = why)
 
 /** The module goes away and comes back during an update: that is no problem to report. A channel that does not close is. */
 internal fun callStatus(sipReady: Boolean, moduleReady: Boolean, problem: ModuleClosure?, firmware: FirmwareUpdate.View) = CallStatus(

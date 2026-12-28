@@ -12,7 +12,12 @@
 
 enum wire_type { W_HFP=1, W_CALL, W_ACK, W_ERROR, W_ANSWER, W_HANGUP,
                  W_AUDIO_START, W_AUDIO_STOP, W_PING, W_CHECK,
-                 W_FW_QUERY, W_FW_INFO, W_FW_BEGIN, W_FW_DATA, W_FW_END, W_FW_STATUS };
+                 W_FW_QUERY, W_FW_INFO, W_FW_BEGIN, W_FW_DATA, W_FW_END, W_FW_STATUS,
+                 W_DIAL, W_DIAL_CANCEL, W_DIAL_STATE };
+#define WIRE_OUT_SID (UINT64_C(1)<<62)
+static inline bool wire_outgoing_sid(uint64_t sid) { return sid > WIRE_OUT_SID && sid <= INT64_MAX; }
+static inline bool wire_firmware(enum wire_type t) { return t >= W_FW_QUERY && t <= W_FW_STATUS; }
+static inline bool wire_reverse(enum wire_type t) { return t >= W_DIAL && t <= W_DIAL_STATE; }
 typedef struct {
     enum wire_type type;
     uint64_t sid;

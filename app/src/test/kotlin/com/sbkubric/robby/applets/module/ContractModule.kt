@@ -291,6 +291,7 @@ internal class ContractModule(private val input: InputStream, private val output
             "hfp" to 1, "call" to 2, "ack" to 3, "error" to 4, "answer" to 5, "hangup" to 6,
             "audio_start" to 7, "audio_stop" to 8, "ping" to 9, "check" to 10,
             "fw_query" to 11, "fw_info" to 12, "fw_begin" to 13, "fw_data" to 14, "fw_end" to 15, "fw_status" to 16,
+            "dial" to 17, "dial_cancel" to 18, "dial_state" to 19,
         )
 
         /** ITU-T G.711 µ-law by its table of segments: value `(2m + 33)·2^e − 33` on the 14-bit scale. */

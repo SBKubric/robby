@@ -21,8 +21,8 @@ import com.sbkubric.robby.AppContainer
 import com.sbkubric.robby.R
 import com.sbkubric.robby.appContainer
 import com.sbkubric.robby.core.applet.AppletCatalog
-import com.sbkubric.robby.core.applet.ConnectorState
 import com.sbkubric.robby.core.applet.ScenarioDescription
+import com.sbkubric.robby.core.applet.SetupState
 import com.sbkubric.robby.core.log.Run
 import com.sbkubric.robby.core.log.RunReason
 import com.sbkubric.robby.core.log.RunStatus
@@ -139,11 +139,11 @@ fun scenarioProblemMark(problems: List<ScenarioProblem>): String? {
 }
 
 @Composable
-fun connectorStateLabel(state: ConnectorState): String = stringResource(
+fun setupStateLabel(state: SetupState): String = stringResource(
     when (state) {
-        ConnectorState.NOT_CONFIGURED -> R.string.connector_not_configured
-        ConnectorState.WORKING -> R.string.connector_working
-        ConnectorState.BROKEN -> R.string.connector_broken
+        SetupState.NOT_CONFIGURED -> R.string.setup_not_configured
+        SetupState.WORKING -> R.string.setup_working
+        SetupState.BROKEN -> R.string.setup_broken
     },
 )
 

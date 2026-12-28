@@ -166,10 +166,10 @@
     <string name="pause_minutes">%1$d мин</string>
     <string name="pause_hours">%1$d ч</string>
 
-    <!-- Connector states -->
-    <string name="connector_not_configured">не настроен</string>
-    <string name="connector_working">работает</string>
-    <string name="connector_broken">сломан</string>
+    <!-- Setup states -->
+    <string name="setup_not_configured">не настроен</string>
+    <string name="setup_working">работает</string>
+    <string name="setup_broken">сломан</string>
 
     <!-- Active applets -->
     <string name="applets_intro">Здесь только апплеты, которым нужна настройка. Остальные работают без неё и видны в редакторе сценария.</string>

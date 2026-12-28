@@ -26,14 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.sbkubric.robby.R
+import com.sbkubric.robby.applets.bridge.callSetup
 import com.sbkubric.robby.core.applet.Applet
-import com.sbkubric.robby.core.applet.ConnectorState
+import com.sbkubric.robby.core.applet.SetupState
+import com.sbkubric.robby.core.applets.ExternalModuleApplet
+import com.sbkubric.robby.core.applets.SipApplet
 import com.sbkubric.robby.core.applets.TelegramApplet
 import com.sbkubric.robby.ui.BackTopBar
 import com.sbkubric.robby.ui.BadgeTone
 import com.sbkubric.robby.ui.StatusBadge
 import com.sbkubric.robby.ui.appContainer
-import com.sbkubric.robby.ui.connectorStateLabel
+import com.sbkubric.robby.ui.setupStateLabel
 import kotlinx.coroutines.launch
 
 /** Local entry point for applets that require configuration. */
@@ -51,9 +54,15 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
         CallSettingsScreen(container.callSettings, callStatus, firmware.running) { settingUpCalls = false }
         return
     }
-    val state by container.telegram.state.collectAsState(initial = ConnectorState.NOT_CONFIGURED)
+    val state by container.telegram.state.collectAsState(initial = SetupState.NOT_CONFIGURED)
     val settings by container.telegram.settings.collectAsState()
     val broken by container.telegram.brokenReason.collectAsState()
+    val callSetup = callSetup(calls, callStatus)
+    val mayOpenCalls = calls.loaded && !disablingCalls
+    val openCalls = {
+        callError = null
+        settingUpCalls = true
+    }
 
     Scaffold(topBar = { BackTopBar(stringResource(R.string.settings_applets), onBack) }) { padding ->
         Column(
@@ -65,15 +74,17 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            container.catalog.applets.filter { it.isConnector }.forEach { applet ->
+            appletsToSetUp(container.catalog).forEach { applet ->
                 when (applet.id) {
-                    TelegramApplet.ID -> ConnectorCard(
+                    TelegramApplet.ID -> SetupCard(
                         applet = applet,
                         state = state,
                         details = settings?.let { stringResource(R.string.applets_telegram_details, it.botUsername, it.groupTitle) },
-                        problem = broken?.takeIf { state == ConnectorState.BROKEN }?.let { stringResource(R.string.applets_broken_reason, it) },
+                        problem = broken?.takeIf { state == SetupState.BROKEN }?.let { stringResource(R.string.applets_broken_reason, it) },
                         onSetup = onSetupTelegram,
                     )
+                    SipApplet.ID -> SetupCard(applet, callSetup.sip, onSetup = openCalls, enabled = mayOpenCalls)
+                    ExternalModuleApplet.ID -> SetupCard(applet, callSetup.module, onSetup = openCalls, enabled = mayOpenCalls)
                 }
             }
             OutlinedCard(Modifier.fillMaxWidth()) {
@@ -88,10 +99,7 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
                     }))
                     CallReadiness(callStatus, calls)
                     if (calls.storageError) CallError(R.string.calls_error_storage) else callError?.let { CallError(it) }
-                    Button(onClick = {
-                        callError = null
-                        settingUpCalls = true
-                    }, enabled = calls.loaded && !disablingCalls) { Text(stringResource(R.string.calls_setup)) }
+                    Button(onClick = openCalls, enabled = mayOpenCalls) { Text(stringResource(R.string.calls_setup)) }
                     if (configuration != null && enabled) {
                         TextButton(onClick = {
                             val revision = calls.revision
@@ -109,23 +117,26 @@ fun ActiveAppletsScreen(onBack: () -> Unit, onSetupTelegram: () -> Unit) {
 }
 
 @Composable
-private fun ConnectorCard(applet: Applet, state: ConnectorState, details: String?, problem: String?, onSetup: () -> Unit) {
+private fun SetupCard(
+    applet: Applet, state: SetupState, details: String? = null, problem: String? = null, onSetup: () -> Unit, enabled: Boolean = true,
+) {
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(applet.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Text(stringResource(R.string.applets_connector), style = MaterialTheme.typography.labelMedium)
-                StatusBadge(connectorStateLabel(state), if (state == ConnectorState.WORKING) BadgeTone.GOOD else BadgeTone.BAD)
+                if (applet.isConnector) Text(stringResource(R.string.applets_connector), style = MaterialTheme.typography.labelMedium)
+                StatusBadge(setupStateLabel(state), if (state == SetupState.WORKING) BadgeTone.GOOD else BadgeTone.BAD)
             }
-            Text(
+            // SIP only starts scenarios.
+            if (applet.actions.isNotEmpty()) Text(
                 stringResource(R.string.applets_actions, applet.actions.joinToString(", ") { it.label }),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (details != null) Text(details, style = MaterialTheme.typography.bodyMedium)
             if (problem != null) Text(problem, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-            Button(onClick = onSetup) {
-                Text(stringResource(if (state == ConnectorState.NOT_CONFIGURED) R.string.applets_setup else R.string.applets_setup_again))
+            Button(onClick = onSetup, enabled = enabled) {
+                Text(stringResource(if (state == SetupState.NOT_CONFIGURED) R.string.applets_setup else R.string.applets_setup_again))
             }
         }
     }

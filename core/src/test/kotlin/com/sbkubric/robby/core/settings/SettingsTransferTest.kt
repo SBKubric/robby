@@ -4,7 +4,10 @@ import com.sbkubric.robby.core.FakeActivityLog
 import com.sbkubric.robby.core.FakeConnectorHealth
 import com.sbkubric.robby.core.FakeScenarioRepository
 import com.sbkubric.robby.core.MutableClock
+import com.sbkubric.robby.core.applet.AppletCatalog
 import com.sbkubric.robby.core.applets.BuiltInApplets
+import com.sbkubric.robby.core.applets.ExternalModuleApplet
+import com.sbkubric.robby.core.applets.SipApplet
 import com.sbkubric.robby.core.engine.ActionPerformer
 import com.sbkubric.robby.core.engine.ActionResult
 import com.sbkubric.robby.core.engine.DeliverRuns
@@ -171,6 +174,32 @@ class SettingsTransferTest {
         new.importConfirmed(Phone(null, bank).export())
 
         assertEquals(listOf("telegram"), new.reset)
+    }
+
+    @Test
+    fun `with the calls in the catalog the file is the same, and only the connectors are set up again, not the external module`() = runBlocking {
+        val file = """{"format":"robby-settings","schemaVersion":1,"serverPhoneName":null,"scenarios":[""" +
+            """{"schemaVersion":2,"id":"bridge","name":"Мост звонка","enabled":true,"trigger":{"id":"call.incoming","params":{}},""" +
+            """"conditions":[],"actions":[{"id":"module.bridge","params":{"recipients":"only:office"}}],"cooldownMinutes":0},""" +
+            """{"schemaVersion":2,"id":"reverse","name":"Обратный мост","enabled":false,"trigger":{"id":"sip.incoming","params":{}},""" +
+            """"conditions":[],"actions":[{"id":"module.dial","params":{"number":"{sip.number}"}}],"cooldownMinutes":0}]}"""
+        val scenarios = listOf(
+            bridge.copy(actions = listOf(Action("module.bridge", mapOf("recipients" to "only:office")))),
+            Scenario(
+                id = "reverse", name = "Обратный мост", enabled = false, trigger = Trigger("sip.incoming"),
+                actions = listOf(Action("module.dial", mapOf("number" to "{sip.number}"))),
+            ),
+        )
+        val phone = Phone(null)
+        val calls = AppletCatalog(catalog.applets + ExternalModuleApplet.applet + SipApplet.applet)
+        val import = ImportSettings(phone.repository, phone.phoneName, ScenarioValidator(calls), calls, phone.delivery) { phone.reset += it }
+
+        val plan = assertIs<ImportSettings.Read.Ready>(import.read(file)).plan
+        import.apply(plan)
+
+        assertEquals(ImportSettings.Plan(scenarios, null, disabled = emptyList(), connectors = listOf("Telegram", "SIP")), plan)
+        assertEquals(listOf("telegram", "sip"), phone.reset)
+        assertEquals(file, phone.export())
     }
 
     @Test

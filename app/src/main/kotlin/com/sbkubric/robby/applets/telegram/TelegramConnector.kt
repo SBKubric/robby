@@ -3,7 +3,7 @@ package com.sbkubric.robby.applets.telegram
 import android.content.Context
 import android.os.SystemClock
 import com.sbkubric.robby.R
-import com.sbkubric.robby.core.applet.ConnectorState
+import com.sbkubric.robby.core.applet.SetupState
 import com.sbkubric.robby.core.applets.TelegramApplet
 import com.sbkubric.robby.core.engine.ActionPerformer
 import com.sbkubric.robby.core.engine.ActionResult
@@ -34,11 +34,11 @@ class TelegramConnector(
     /** Why Telegram rejected the bot (token revoked, bot removed from the group); `null` while it works. */
     val brokenReason: StateFlow<String?> = store.brokenReason
 
-    val state: Flow<ConnectorState> = combine(store.settings, store.brokenReason) { settings, broken ->
+    val state: Flow<SetupState> = combine(store.settings, store.brokenReason) { settings, broken ->
         when {
-            settings == null -> ConnectorState.NOT_CONFIGURED
-            broken != null -> ConnectorState.BROKEN
-            else -> ConnectorState.WORKING
+            settings == null -> SetupState.NOT_CONFIGURED
+            broken != null -> SetupState.BROKEN
+            else -> SetupState.WORKING
         }
     }
 

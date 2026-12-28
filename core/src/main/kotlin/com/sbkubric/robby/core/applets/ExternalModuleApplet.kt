@@ -39,6 +39,7 @@ object ExternalModuleApplet {
                 liveTriggerId = SipApplet.INCOMING,
             ),
         ),
+        needsSetup = true,
     )
 
     /**

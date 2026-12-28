@@ -15,6 +15,8 @@ data class Applet(
     val actions: List<ActionSpec> = emptyList(),
     /** A connector needs an external account and its own setup («Активные апплеты»). */
     val isConnector: Boolean = false,
+    /** It has a [SetupState] and is listed in «Активные апплеты»: every connector, and an applet with a device to set up. */
+    val needsSetup: Boolean = isConnector,
 )
 
 /** A trigger an applet offers, e.g. `sms.in`. */

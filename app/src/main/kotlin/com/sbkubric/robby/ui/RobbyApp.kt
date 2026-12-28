@@ -31,7 +31,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.sbkubric.robby.R
-import com.sbkubric.robby.core.applet.ConnectorState
+import com.sbkubric.robby.core.applet.SetupState
 import com.sbkubric.robby.ui.editor.EditorScreen
 import com.sbkubric.robby.ui.scenarios.ScenariosScreen
 import com.sbkubric.robby.ui.settings.ActiveAppletsScreen
@@ -90,9 +90,9 @@ private enum class Tab(@StringRes val label: Int, val icon: ImageVector) {
 private fun HomeScreen(onOpenScenario: (String?) -> Unit, onOpenApplets: () -> Unit, onOpenLog: () -> Unit) {
     var current by rememberSaveable { mutableStateOf(Tab.Scenarios) }
     val checks = rememberPhoneChecks()
-    val telegram by appContainer().telegram.state.collectAsState(initial = ConnectorState.NOT_CONFIGURED)
+    val telegram by appContainer().telegram.state.collectAsState(initial = SetupState.NOT_CONFIGURED)
     // The red dot on «Настройки»: a check fails or a connector is broken.
-    val settingsProblem = checks.any { !it.ok } || telegram == ConnectorState.BROKEN
+    val settingsProblem = checks.any { !it.ok } || telegram == SetupState.BROKEN
     val problemLabel = stringResource(R.string.settings_problem)
     Scaffold(
         floatingActionButton = {

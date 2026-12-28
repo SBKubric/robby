@@ -37,12 +37,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sbkubric.robby.R
 import com.sbkubric.robby.checks.ServerPhoneChecks
-import com.sbkubric.robby.core.applet.ConnectorState
+import com.sbkubric.robby.core.applet.SetupState
 import com.sbkubric.robby.core.settings.ImportSettings
 import com.sbkubric.robby.ui.appContainer
-import com.sbkubric.robby.ui.connectorStateLabel
 import com.sbkubric.robby.ui.formatRunTime
 import com.sbkubric.robby.ui.scenarioProblemMark
+import com.sbkubric.robby.ui.setupStateLabel
 import java.time.LocalDate
 
 /**
@@ -58,7 +58,7 @@ fun SettingsScreen(
 ) {
     val container = appContainer()
     val context = LocalContext.current
-    val telegram by container.telegram.state.collectAsState(initial = ConnectorState.NOT_CONFIGURED)
+    val telegram by container.telegram.state.collectAsState(initial = SetupState.NOT_CONFIGURED)
     val runs by remember { container.activityLog.observeRecent() }.collectAsState(initial = emptyList())
     val phoneName = container.serverPhoneName
     val customName by phoneName.customName.collectAsState()
@@ -82,9 +82,9 @@ fun SettingsScreen(
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         NavRow(
             title = stringResource(R.string.settings_applets),
-            summary = stringResource(R.string.settings_applets_summary, connectorStateLabel(telegram)),
+            summary = stringResource(R.string.settings_applets_summary, setupStateLabel(telegram)),
             onClick = onOpenApplets,
-            problem = telegram == ConnectorState.BROKEN,
+            problem = telegram == SetupState.BROKEN,
         )
         HorizontalDivider()
         val last = runs.firstOrNull()

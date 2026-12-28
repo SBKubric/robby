@@ -106,6 +106,60 @@ static void ota_flush(void)
     assert(!channel.writing && !r.count && !test_ota.out.type);
 }
 
+static void ota_acl_connected(bool owner, esp_bt_status_t status)
+{
+    esp_bt_gap_cb_param_t e={.acl_conn_cmpl_stat={.stat=status}};
+    memcpy(e.acl_conn_cmpl_stat.bda,r.owner,sizeof r.owner);
+    if (!owner) e.acl_conn_cmpl_stat.bda[0]^=1;
+    gap_cb(ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT,&e);
+}
+
+static void ota_acl_disconnected(bool owner)
+{
+    esp_bt_gap_cb_param_t e={0};
+    memcpy(e.acl_disconn_cmpl_stat.bda,r.owner,sizeof r.owner);
+    if (!owner) e.acl_disconn_cmpl_stat.bda[0]^=1;
+    gap_cb(ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT,&e);
+}
+
+static void ota_profiles_closed(void)
+{
+    esp_spp_cb_param_t spp={.close={.handle=1}};
+    esp_hf_client_cb_param_t hf={.conn_stat={.state=ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED}};
+    memcpy(hf.conn_stat.remote_bda,r.owner,sizeof r.owner);
+    hf_cb(ESP_HF_CLIENT_CONNECTION_STATE_EVT,&hf);
+    spp_deliver(ESP_SPP_CLOSE_EVT,&spp);
+}
+
+static void ota_restart_acl(void)
+{
+    for (unsigned rollback=0; rollback<2; ++rollback) {
+        ota_ready_in(true,rollback?FW_BOOT_PENDING:FW_BOOT_VALID);
+        ota_acl_connected(true,ESP_BT_STATUS_SUCCESS);
+        if (rollback) fake_ms=300000;
+        else { test_ota.switch_at=micros(); test_ota.selected=FW_SELECTED_TARGET; link.switch_done=true; }
+        spp_channel_step();
+        assert(hfp_disconnects==1 && spp_disconnects==1 && ota_invalidations==rollback && !ota_restarts);
+        ota_profiles_closed(); // Only the owner's ACL remains.
+        assert(!link.closing && !r.slc && !r.hf_connected && !ota_restarts);
+        ota_acl_disconnected(false);
+        fake_ms+=4500;
+        spp_channel_step(); assert(!ota_restarts);
+        radio_tick(fake_ms);
+        ota_acl_disconnected(true);
+        spp_channel_step(); assert(ota_restarts==1);
+    }
+
+    ota_ready(true);
+    ota_acl_connected(false,ESP_BT_STATUS_SUCCESS);
+    ota_acl_connected(true,ESP_BT_STATUS_FAIL);
+    test_ota.switch_at=micros(); test_ota.selected=FW_SELECTED_TARGET; link.switch_done=true;
+    spp_channel_step();
+    ota_profiles_closed(); assert(ota_restarts==1); // No owner ACL to wait for.
+
+    update=NULL; boot=NULL; reboot_started=false; restart_plan=(fw_restart_t){0};
+}
+
 static void pending_ring_and_rollback(void)
 {
     uint8_t tk[4], empty=0;
@@ -229,6 +283,10 @@ static void ota_radio_cases(void)
     spp_channel_step();
     assert(hfp_disconnects==1 && spp_disconnects==1 && !ota_restarts);
     fake_ms+=1000;
+    spp_channel_step(); assert(!ota_restarts);
+    fake_ms+=4999;
+    spp_channel_step(); assert(!ota_restarts);
+    ++fake_ms;
     spp_channel_step(); assert(ota_restarts==1);
     pending_ring_and_rollback();
     update=NULL; boot=NULL; reboot_started=false; restart_plan=(fw_restart_t){0};

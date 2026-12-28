@@ -86,6 +86,8 @@ typedef struct {
     bool (*profiles_open)(void);
     void (*restart)(void);
 } fw_restart_effects_t;
+// IDF Bluedroid idles a channel-less BR/EDR ACL for 4 s; leave 2 s for close/HCI events.
+#define FW_RESTART_LINK_WAIT_US UINT64_C(6000000)
 typedef struct { uint64_t grace_by, restart_by, stopped_by; bool planned, stopped; } fw_restart_t;
 void fw_restart_plan(fw_restart_t *, uint64_t start, uint64_t grace, uint64_t limit);
 void fw_restart_poll(fw_restart_t *, uint64_t now, bool writer_done, const fw_restart_effects_t *);

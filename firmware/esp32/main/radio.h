@@ -27,7 +27,7 @@ void radio_fw_inhibit(bool inhibit);
 void radio_fw_notify_idle(uint32_t epoch);
 bool radio_fw_reserve_recovery(void);
 void radio_fw_disconnect(void);
-bool radio_fw_hfp_open(void);
+bool radio_fw_links_open(void); // HFP or the owner's underlying ACL.
 bool radio_record(uint32_t epoch, radio_record_t *out);
 bool radio_has_record(uint32_t epoch);
 void radio_command(uint32_t epoch, const wire_frame_t *f, uint64_t now);

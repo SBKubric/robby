@@ -900,6 +900,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "ack-arrival")) ack_from_btc_time();
     if (argc == 1 || !strcmp(argv[1], "audio-start")) transport_audio_start();
     if (argc == 1 || !strcmp(argv[1], "ota")) ota_radio_cases();
+    if (argc == 1 || !strcmp(argv[1], "ota-restart-acl")) ota_restart_acl();
     if (argc == 1 || !strcmp(argv[1], "reverse")) radio_reverse_cases();
     if (argc == 1 || !strcmp(argv[1], "reverse-sco-alerting")) reverse_sco_and_alerting();
     if (argc == 1 || !strcmp(argv[1], "reverse-forget")) reverse_forget_repair();

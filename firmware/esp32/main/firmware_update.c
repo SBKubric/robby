@@ -372,7 +372,7 @@ void fw_restart_poll(fw_restart_t *r, uint64_t now, bool writer_done, const fw_r
     if (!r->planned) return;
     if (!r->stopped && (writer_done || now >= r->grace_by)) {
         r->stopped = true;
-        r->stopped_by = now+1000000;
+        r->stopped_by = now+FW_RESTART_LINK_WAIT_US;
         TRACE(ota_restart, 1, now);
         fx->stop_links();
     }

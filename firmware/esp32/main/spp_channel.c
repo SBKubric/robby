@@ -293,18 +293,18 @@ static void stop_profiles(void)
     fw_boot_profiles_stopped(boot);
 }
 
-static bool profiles_open(void) { return link.closing || radio_fw_hfp_open(); }
+static bool profiles_open(void) { return link.closing || radio_fw_links_open(); }
 
 static void poll_restart(void)
 {
     if (!boot || !update) return;
     if (!reboot_started) {
         if (boot->restart_at) {
-            fw_restart_plan(&restart_plan,boot->restart_at,0,1000000);
+            fw_restart_plan(&restart_plan,boot->restart_at,0,FW_RESTART_LINK_WAIT_US);
             reboot_started=true;
         } else if (update->switch_at) {
-            bool known=update->selected==FW_SELECTED_TARGET;
-            fw_restart_plan(&restart_plan,update->switch_at,known?1000000:0,known?2000000:1000000);
+            uint64_t grace=update->selected==FW_SELECTED_TARGET ? 1000000 : 0;
+            fw_restart_plan(&restart_plan,update->switch_at,grace,grace+FW_RESTART_LINK_WAIT_US);
             reboot_started=true;
         }
     }

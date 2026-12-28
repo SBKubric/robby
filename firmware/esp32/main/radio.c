@@ -82,7 +82,7 @@ static struct {
     bool early_active, sco_seen, clcc_outgoing, clcc_conference;
     enum auto_code phone_veto;
     bool fw_lease, fw_inhibit, fw_suppressed, fw_ring_pending, fw_idle_notify, fw_stopping;
-    bool hf_connected, fw_sco_busy;
+    bool hf_connected, fw_sco_busy, fw_acl_open;
     uint64_t fw_quiet_from;
     reverse_t rev;
     uint64_t rev_generation, rev_veto, rev_repair_at, rev_disconnect_by, rev_sco_since, rev_audio_sid;
@@ -213,9 +213,9 @@ void radio_fw_disconnect(void)
     if (hfp) (void)esp_hf_client_disconnect(peer);
 }
 
-bool radio_fw_hfp_open(void)
+bool radio_fw_links_open(void)
 {
-    enter(); bool hfp = r.slc || r.hf_connected; leave(); return hfp;
+    enter(); bool open = r.slc || r.hf_connected || r.fw_acl_open; leave(); return open;
 }
 #endif
 
@@ -1232,8 +1232,13 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
         if (p->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
             if (!r.owns && r.pending && r.approved && same(r.candidate, p->auth_cmpl.bda) &&
                 (p->auth_cmpl.lk_type == ESP_BT_LINK_KEY_AUTHED_COMB_P256 ||
-                 p->auth_cmpl.lk_type == ESP_BT_LINK_KEY_AUTHED_COMB_P192)) r.store_owner = true;
-            else (void)esp_bt_gap_remove_bond_device(p->auth_cmpl.bda);
+                 p->auth_cmpl.lk_type == ESP_BT_LINK_KEY_AUTHED_COMB_P192)) {
+                r.store_owner = true;
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+                // First pairing authenticates an ACL opened before this peer was the owner.
+                r.fw_acl_open = true;
+#endif
+            } else (void)esp_bt_gap_remove_bond_device(p->auth_cmpl.bda);
         }
         if (r.pending && same(r.candidate, p->auth_cmpl.bda)) cancel_pair();
         break;
@@ -1248,14 +1253,13 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
 #endif
         }
         break;
-#ifdef CONFIG_ROBBY_TRACE
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
         if (r.owns && same(r.owner, p->acl_conn_cmpl_stat.bda) &&
             p->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
-#if defined(CONFIG_ROBBY_RFCOMM_LAB)
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+            r.fw_acl_open = true;
+#elif defined(CONFIG_ROBBY_TRACE)
             acl_sniff = false;
-#endif
-#ifdef CONFIG_ROBBY_RFCOMM_LAB
             rf_link.acl_mode = ESP_BT_PM_MD_ACTIVE;
             rf_link.acl_interval = 0;
             rf_status();
@@ -1263,6 +1267,7 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
             TRACE(acl_mode, ESP_BT_PM_MD_ACTIVE, 0);
         }
         break;
+#ifdef CONFIG_ROBBY_TRACE
     case ESP_BT_GAP_MODE_CHG_EVT:
         if (r.owns && same(r.owner, p->mode_chg.bda)) {
 #if defined(CONFIG_ROBBY_RFCOMM_LAB)
@@ -1280,6 +1285,10 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
         break;
 #endif
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        if (((r.owns || r.fw_stopping) && same(r.owner, p->acl_disconn_cmpl_stat.bda)) ||
+            (r.store_owner && same(r.candidate, p->acl_disconn_cmpl_stat.bda))) r.fw_acl_open = false;
+#endif
         if (r.owns && same(r.owner, p->acl_disconn_cmpl_stat.bda)) {
 #if defined(CONFIG_ROBBY_RFCOMM_LAB)
             acl_sniff = false;
@@ -1309,6 +1318,7 @@ static void forget(void)
 #ifndef CONFIG_ROBBY_RFCOMM_LAB
     r.rev_link=REV_LINK_OK;
     r.rev_repair_at=r.rev_disconnect_by=0;
+    if (!r.fw_stopping) r.fw_acl_open = false;
 #endif
     r.at_desync = true;
     r.store_owner = r.owns = false;
@@ -1363,6 +1373,9 @@ void radio_tick(uint64_t now)
         memcpy(r.owner, r.candidate, sizeof r.owner);
         r.owns = trusted_bond() && nvs_set_blob(r.nvs, "owner", r.owner, sizeof r.owner) == ESP_OK &&
                  nvs_commit(r.nvs) == ESP_OK;
+#ifndef CONFIG_ROBBY_RFCOMM_LAB
+        if (!r.owns) r.fw_acl_open = false;
+#endif
         if (!r.owns) (void)esp_bt_gap_remove_bond_device(r.candidate);
     }
     if (r.pair_by && now >= r.pair_by) cancel_pair();
